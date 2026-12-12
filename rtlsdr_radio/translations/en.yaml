@@ -1,0 +1,31 @@
+configuration:
+  device:
+    name: RTL-SDR dongle
+    description: The USB device node of the dongle, for example /dev/bus/usb/001/004.
+  modulation:
+    name: Default demodulation
+    description: Used when the URL has no ?mode= (wfm for broadcast FM, fm for narrowband, am, usb, lsb).
+  gain:
+    name: Tuner gain
+    description: "auto, or a gain in dB such as 40.2"
+  ppm:
+    name: Frequency correction (ppm)
+    description: Crystal error correction for the dongle.
+  squelch:
+    name: Squelch level
+    description: 0 disables squelch. Ignored for wfm.
+  bitrate:
+    name: MP3 bitrate (kbps)
+  ssl:
+    name: Use HTTPS
+    description: Serve over HTTPS. Uses the certificate in /ssl, or a self-signed one if none is found.
+  certfile:
+    name: Certificate file
+    description: File name inside /ssl.
+  keyfile:
+    name: Private key file
+    description: File name inside /ssl.
+  log_level:
+    name: Log level
+network:
+  8443/tcp: Web player port
