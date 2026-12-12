@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RTL-SDR Radio</title>
+<style>
+  :root { color-scheme: light dark; --accent: #03a9f4; --bg: #f5f5f5; --card: #fff; --fg: #212121; --muted: #727272; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #111; --card: #1c1c1c; --fg: #e1e1e1; --muted: #9b9b9b; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg);
+         font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { width: min(440px, 94vw); background: var(--card); border-radius: 16px; padding: 24px;
+         box-shadow: 0 2px 12px rgba(0,0,0,.12); }
+  h1 { font-size: 14px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 0 0 12px; }
+  .freq { font-size: 56px; font-weight: 300; font-variant-numeric: tabular-nums; text-align: center; margin: 8px 0 0; }
+  .freq small { font-size: 20px; color: var(--muted); }
+  .mode { text-align: center; color: var(--muted); margin-bottom: 16px; }
+  .row { display: flex; gap: 8px; margin: 12px 0; }
+  button, input, select { font: inherit; border-radius: 10px; border: 1px solid rgba(127,127,127,.35);
+                          padding: 10px 12px; background: transparent; color: inherit; }
+  button { cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; flex: 1; font-weight: 600; }
+  .step { flex: 1; }
+  input { flex: 1; min-width: 0; }
+  #status { min-height: 1.4em; color: var(--muted); font-size: 14px; text-align: center; }
+  #status.error { color: #db4437; }
+  audio { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>RTL-SDR Radio</h1>
+  <div class="freq"><span id="freq">--</span> <small>MHz</small></div>
+  <div class="mode" id="modeLabel"></div>
+
+  <div class="row">
+    <button class="step" data-step="-1">−1</button>
+    <button class="step" data-step="-0.1">−0.1</button>
+    <button class="step" data-step="0.1">+0.1</button>
+    <button class="step" data-step="1">+1</button>
+  </div>
+  <div class="row"><button class="primary" id="play">Play</button></div>
+
+  <form class="row" id="tune">
+    <input id="freqInput" type="number" step="any" min="24" max="1766" placeholder="Frequency in MHz" required>
+    <select id="modeInput" aria-label="Demodulation">
+      <option value="wfm">WFM</option><option value="fm">FM</option><option value="am">AM</option>
+      <option value="usb">USB</option><option value="lsb">LSB</option>
+    </select>
+    <button type="submit">Tune</button>
+  </form>
+  <div id="status"></div>
+  <audio id="audio" preload="none"></audio>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const audio = $("audio"), playBtn = $("play"), statusEl = $("status");
+  const params = new URLSearchParams(location.search);
+  const match = location.pathname.match(/^\/(\d+(?:\.\d+)?)\/?$/);
+  let freq = match ? parseFloat(match[1]) : null;
+  let mode = params.get("mode");
+  let playing = false;
+
+  const setStatus = (text, isError = false) => { statusEl.textContent = text; statusEl.classList.toggle("error", isError); };
+  const fmt = (f) => (Math.round(f * 1e6) / 1e6).toString();
+
+  function render() {
+    $("freq").textContent = freq === null ? "--" : fmt(freq);
+    $("modeLabel").textContent = (mode || "").toUpperCase();
+    $("modeInput").value = mode || "wfm";
+    if (freq !== null) $("freqInput").value = fmt(freq);
+    playBtn.disabled = freq === null;
+    playBtn.textContent = playing ? "Stop" : "Play";
+    document.title = freq === null ? "RTL-SDR Radio" : `${fmt(freq)} MHz · RTL-SDR Radio`;
+  }
+
+  function streamUrl() { return `/${fmt(freq)}/stream.mp3?mode=${mode}&t=${Date.now()}`; }
+
+  function play() {
+    if (freq === null) return;
+    playing = true; render();
+    setStatus("Tuning…");
+    audio.src = streamUrl();
+    audio.play().catch((err) => { playing = false; render(); setStatus(`Press Play to start (${err.name})`); });
+  }
+
+  function stop() {
+    playing = false;
+    audio.pause(); audio.removeAttribute("src"); audio.load();
+    render(); setStatus("Stopped");
+  }
+
+  function go(newFreq, newMode) {
+    freq = newFreq; mode = newMode || mode;
+    history.pushState(null, "", `/${fmt(freq)}${mode ? `?mode=${mode}` : ""}`);
+    render();
+    if (playing) play();
+  }
+
+  audio.addEventListener("playing", () => setStatus(`Listening to ${fmt(freq)} MHz ${mode.toUpperCase()}`));
+  audio.addEventListener("waiting", () => setStatus("Buffering…"));
+  const ended = async () => {
+    if (!playing) return;
+    playing = false; render();
+    try {
+      const s = await (await fetch("/api/status")).json();
+      if (s.error) setStatus(s.error, true);
+      else if (s.tuned && s.frequency_mhz !== freq) setStatus(`Someone else tuned the dongle to ${fmt(s.frequency_mhz)} MHz`, true);
+      else setStatus("The stream stopped. Press Play to retry.", true);
+    } catch { setStatus("Lost connection to the app", true); }
+  };
+  audio.addEventListener("ended", ended);
+  audio.addEventListener("error", () => { if (audio.getAttribute("src")) ended(); });
+
+  playBtn.addEventListener("click", () => (playing ? stop() : play()));
+  document.querySelectorAll(".step").forEach((b) => b.addEventListener("click", () => {
+    if (freq !== null) go(Math.round((freq + parseFloat(b.dataset.step)) * 1e4) / 1e4);
+  }));
+  $("tune").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const f = parseFloat($("freqInput").value);
+    if (f >= 24 && f <= 1766) { go(f, $("modeInput").value); if (!playing) play(); }
+    else setStatus("Enter a frequency between 24 and 1766 MHz", true);
+  });
+  window.addEventListener("popstate", () => location.reload());
+
+  fetch("/api/status").then((r) => r.json()).then((s) => {
+    mode = mode || s.default_mode;
+    if (freq === null && s.tuned) { freq = s.frequency_mhz; mode = s.mode; }
+    render();
+    if (freq === null) setStatus("Enter a frequency to start");
+    else play();
+  }).catch(() => { mode = mode || "wfm"; render(); });
+  render();
+})();
+</script>
+</body>
+</html>
