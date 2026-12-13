@@ -7,7 +7,7 @@ configuration:
     description: Used when the URL has no ?mode= (wfm for broadcast FM, fm for narrowband, am, usb, lsb).
   gain:
     name: Tuner gain
-    description: "auto, or a gain in dB such as 40.2"
+    description: "auto, or a gain in dB such as 40.2. A URL can override it with ?gain=."
   ppm:
     name: Frequency correction (ppm)
     description: Crystal error correction for the dongle.
@@ -16,6 +16,33 @@ configuration:
     description: 0 disables squelch. Ignored for wfm.
   bitrate:
     name: MP3 bitrate (kbps)
+  wfm_sample_rate:
+    name: WFM sample rate / bandwidth (Hz)
+    description: rtl_fm -s for wide FM (broadcast radio). Default 200000.
+  wfm_options:
+    name: WFM rtl_fm options
+    description: "Comma-separated rtl_fm -E flags: deemp, dc, edge, direct, offset. Default deemp."
+  fm_sample_rate:
+    name: FM (narrow) sample rate / bandwidth (Hz)
+    description: rtl_fm -s for narrowband FM. 12500 for 12.5 kHz channels, 24000 for wider ones.
+  fm_options:
+    name: FM (narrow) rtl_fm options
+    description: "Comma-separated rtl_fm -E flags: deemp, dc, edge, direct, offset."
+  am_sample_rate:
+    name: AM sample rate / bandwidth (Hz)
+    description: rtl_fm -s for AM. Default 24000.
+  am_options:
+    name: AM rtl_fm options
+    description: "Comma-separated rtl_fm -E flags, for example dc."
+  ssb_sample_rate:
+    name: USB/LSB sample rate / bandwidth (Hz)
+    description: rtl_fm -s for single sideband. Default 12000.
+  ssb_options:
+    name: USB/LSB rtl_fm options
+    description: "Comma-separated rtl_fm -E flags."
+  extra_args:
+    name: Extra rtl_fm arguments
+    description: "Added to every rtl_fm command, for example -A fast -F 9. Don't add -d, -f or an output file."
   stations:
     name: Stations
     description: "Presets streamed at /station/<name> and listed in /playlist.m3u. Each has a name, a frequency in MHz and an optional mode."

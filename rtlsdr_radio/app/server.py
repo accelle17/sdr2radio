@@ -26,12 +26,14 @@ import json
 import logging
 import os
 import re
+import shlex
 import signal
 import ssl
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlencode
 
 from aiohttp import web
 
@@ -52,14 +54,21 @@ IDLE_STOP_SECONDS = 2  # short grace so a page reload doesn't drop the tuner
 FREQ = r"[0-9]+(?:\.[0-9]+)?"
 ICY_METAINT = 16000
 
-# mode -> (rtl_fm -M value, rtl_fm sample rate, audio output rate)
-MODES = {
-    "wfm": ("wbfm", 200_000, 48_000),
-    "fm": ("fm", 24_000, 24_000),
-    "am": ("am", 24_000, 24_000),
-    "usb": ("usb", 12_000, 12_000),
-    "lsb": ("lsb", 12_000, 12_000),
+# mode -> rtl_fm -M value. Default sample rates and -E options come from the
+# app options (wfm_sample_rate, wfm_options, ...), see MODE_DEFAULTS.
+MODES = {"wfm": "wbfm", "fm": "fm", "am": "am", "usb": "usb", "lsb": "lsb"}
+# Option-name prefix for each mode; usb and lsb share the "ssb" settings.
+MODE_PREFIX = {"wfm": "wfm", "fm": "fm", "am": "am", "usb": "ssb", "lsb": "ssb"}
+MODE_DEFAULTS = {
+    "wfm_sample_rate": 200_000, "wfm_options": "deemp",
+    "fm_sample_rate": 24_000, "fm_options": "",
+    "am_sample_rate": 24_000, "am_options": "",
+    "ssb_sample_rate": 12_000, "ssb_options": "",
 }
+# rtl_fm -E flags.
+ENABLE_OPTIONS = ("edge", "dc", "deemp", "direct", "offset")
+MIN_SAMPLE_RATE, MAX_SAMPLE_RATE = 1_000, 3_200_000
+MAX_AUDIO_RATE = 48_000
 
 _LOGGER = logging.getLogger("rtlsdr_radio")
 
@@ -72,6 +81,8 @@ def load_options() -> dict:
         "ppm": 0,
         "squelch": 0,
         "bitrate": 128,
+        "extra_args": "",
+        **MODE_DEFAULTS,
         "stations": [],
         "ssl": True,
         "certfile": "fullchain.pem",
@@ -92,15 +103,34 @@ def slugify(name: str) -> str:
 
 @dataclass(frozen=True)
 class Tuning:
+    """What to listen to (mhz, mode) and how (the rtl_fm settings)."""
+
     mhz: float
     mode: str
+    sample_rate: int = 0
+    gain: str = "auto"
+    squelch: int = 0
+    enable: tuple[str, ...] = field(default=())
 
     @property
     def hz(self) -> int:
         return int(round(self.mhz * 1_000_000))
 
+    @property
+    def key(self) -> tuple[float, str]:
+        """Listeners with the same key share one dongle, whatever their settings."""
+        return (self.mhz, self.mode)
+
+    @property
+    def audio_rate(self) -> int:
+        return min(self.sample_rate, MAX_AUDIO_RATE)
+
     def label(self) -> str:
         return f"{self.mhz:g} MHz {self.mode.upper()}"
+
+    def settings(self) -> str:
+        return (f"sample_rate={self.sample_rate} gain={self.gain} squelch={self.squelch} "
+                f"options={','.join(self.enable) or 'none'}")
 
 
 class Tuner:
@@ -120,18 +150,18 @@ class Tuner:
         self._lock = asyncio.Lock()
 
     def _commands(self, tuning: Tuning) -> tuple[list[str], list[str]]:
-        mode, sample_rate, out_rate = MODES[tuning.mode]
+        out_rate = tuning.audio_rate
         rtl = [RTL_FM, "-d", self.device_index, "-f", str(tuning.hz),
-               "-M", mode, "-s", str(sample_rate), "-r", str(out_rate)]
-        gain = str(self.options.get("gain", "auto")).strip().lower()
-        if gain not in ("", "auto"):
-            rtl += ["-g", gain]
+               "-M", MODES[tuning.mode], "-s", str(tuning.sample_rate), "-r", str(out_rate)]
+        if tuning.gain != "auto":
+            rtl += ["-g", tuning.gain]
         if int(self.options.get("ppm", 0)):
             rtl += ["-p", str(int(self.options["ppm"]))]
-        if int(self.options.get("squelch", 0)) and tuning.mode != "wfm":
-            rtl += ["-l", str(int(self.options["squelch"]))]
-        if tuning.mode == "wfm":
-            rtl += ["-E", "deemp"]
+        if tuning.squelch:
+            rtl += ["-l", str(tuning.squelch)]
+        for flag in tuning.enable:
+            rtl += ["-E", flag]
+        rtl += shlex.split(str(self.options.get("extra_args") or ""))
         rtl.append("-")
         ffmpeg = [FFMPEG, "-hide_banner", "-loglevel", "error",
                   "-f", "s16le", "-ar", str(out_rate), "-ac", "1", "-i", "pipe:0",
@@ -154,9 +184,13 @@ class Tuner:
             if self._idle:
                 self._idle.cancel()
                 self._idle = None
-            if tuning != self.tuning or not self.running:
+            if not self.running or self.tuning is None or tuning.key != self.tuning.key:
                 await self._stop()
                 await self._start(tuning)
+            elif tuning != self.tuning:
+                _LOGGER.info("%s: joining %s with its current settings (%s), not %s",
+                             self.label, self.tuning.label(), self.tuning.settings(),
+                             tuning.settings())
             queue: asyncio.Queue = asyncio.Queue(maxsize=128)
             self.listeners.add(queue)
             return queue
@@ -258,6 +292,7 @@ class Tuner:
             "tuned": self.running,
             "frequency_mhz": self.tuning.mhz if self.tuning and self.running else None,
             "mode": self.tuning.mode if self.tuning and self.running else None,
+            "settings": self.tuning.settings() if self.tuning and self.running else None,
             "listeners": len(self.listeners),
             "error": self.error,
         }
@@ -273,7 +308,7 @@ class TunerPool:
     def _pick(self, tuning: Tuning) -> Tuner:
         # 1. A dongle already playing this frequency: share it.
         for tuner in self.tuners:
-            if tuner.running and tuner.tuning == tuning:
+            if tuner.running and tuner.tuning and tuner.tuning.key == tuning.key:
                 return tuner
         # 2. A free dongle, preferring one that's fully stopped.
         free = [t for t in self.tuners if t.free]
@@ -296,13 +331,65 @@ class TunerPool:
         return [t.status() for t in self.tuners]
 
 
-def validate(mhz: float, mode: str) -> Tuning:
+def _bad(text: str) -> web.HTTPBadRequest:
+    return web.HTTPBadRequest(text=text)
+
+
+def parse_gain(value: object) -> str:
+    gain = str(value).strip().lower()
+    if gain in ("", "auto"):
+        return "auto"
+    try:
+        if not 0 <= float(gain) <= 60:
+            raise ValueError
+    except ValueError:
+        raise _bad(f"Gain must be 'auto' or 0-60 dB, not {value!r}") from None
+    return gain
+
+
+def parse_enable(value: object) -> tuple[str, ...]:
+    flags = [f.strip().lower() for f in str(value or "").replace(" ", ",").split(",") if f.strip()]
+    if flags in (["none"], ["off"]):
+        return ()
+    unknown = [f for f in flags if f not in ENABLE_OPTIONS]
+    if unknown:
+        raise _bad(f"Unknown rtl_fm -E option(s) {', '.join(unknown)}. "
+                   f"Use: {', '.join(ENABLE_OPTIONS)} (or none)")
+    return tuple(dict.fromkeys(flags))
+
+
+def validate(mhz: float, mode: str, options: dict, overrides: dict | None = None) -> Tuning:
+    """Build a Tuning from the app options, with optional per-URL/per-station overrides.
+
+    Overrides: sample_rate (or bw), gain, squelch, options (comma list of -E flags).
+    """
+    overrides = {k: v for k, v in (overrides or {}).items() if v not in (None, "")}
     if not MIN_MHZ <= mhz <= MAX_MHZ:
-        raise web.HTTPBadRequest(
-            text=f"{mhz:g} MHz is outside the RTL-SDR range ({MIN_MHZ:g}-{MAX_MHZ:g} MHz)")
+        raise _bad(f"{mhz:g} MHz is outside the RTL-SDR range ({MIN_MHZ:g}-{MAX_MHZ:g} MHz)")
     if mode not in MODES:
-        raise web.HTTPBadRequest(text=f"Unknown mode {mode!r}. Use one of: {', '.join(MODES)}")
-    return Tuning(round(mhz, 6), mode)
+        raise _bad(f"Unknown mode {mode!r}. Use one of: {', '.join(MODES)}")
+    prefix = MODE_PREFIX[mode]
+    try:
+        sample_rate = int(float(overrides.get("sample_rate", overrides.get(
+            "bw", options.get(f"{prefix}_sample_rate", MODE_DEFAULTS[f"{prefix}_sample_rate"])))))
+        squelch = int(overrides.get("squelch", options.get("squelch", 0)))
+    except (TypeError, ValueError):
+        raise _bad("sample_rate/bw and squelch must be numbers") from None
+    if not MIN_SAMPLE_RATE <= sample_rate <= MAX_SAMPLE_RATE:
+        raise _bad(f"Sample rate must be {MIN_SAMPLE_RATE}-{MAX_SAMPLE_RATE} Hz")
+    if not 0 <= squelch <= 1000:
+        raise _bad("Squelch must be 0-1000")
+    if mode == "wfm":
+        squelch = 0  # squelch makes no sense on broadcast FM and causes dropouts
+    return Tuning(
+        mhz=round(mhz, 6), mode=mode, sample_rate=sample_rate,
+        gain=parse_gain(overrides.get("gain", options.get("gain", "auto"))),
+        squelch=squelch,
+        enable=parse_enable(overrides.get("options", options.get(f"{prefix}_options", ""))),
+    )
+
+
+OVERRIDE_KEYS = ("sample_rate", "bw", "gain", "squelch", "options")
 
 
 def icy_block(title: str) -> bytes:
@@ -326,20 +413,23 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
         try:
             name = str(station["name"])
             stations[slugify(name)] = (name, validate(
-                float(station["frequency"]), str(station.get("mode") or default_mode).lower()))
+                float(station["frequency"]), str(station.get("mode") or default_mode).lower(),
+                options, {k: station.get(k) for k in OVERRIDE_KEYS}))
         except (KeyError, ValueError, web.HTTPException) as err:
             _LOGGER.warning("Skipping station %r: %s", station, getattr(err, "text", err))
     player_html = (WEB_DIR / "player.html").read_text()
 
     def tuning_from(request: web.Request) -> Tuning:
         mode = request.match_info.get("mode") or request.query.get("mode", default_mode)
-        return validate(float(request.match_info["freq"]), mode.lower())
+        return validate(float(request.match_info["freq"]), mode.lower(), options,
+                        {k: request.query.get(k) for k in OVERRIDE_KEYS})
 
     def base_url(request: web.Request) -> str:
         return f"{request.scheme}://{request.host}"
 
     def stream_url(request: web.Request, tuning: Tuning) -> str:
-        return f"{base_url(request)}/{tuning.mode}/{tuning.mhz:g}.mp3"
+        query = urlencode({k: request.query[k] for k in OVERRIDE_KEYS if request.query.get(k)})
+        return f"{base_url(request)}/{tuning.mode}/{tuning.mhz:g}.mp3" + (f"?{query}" if query else "")
 
     async def stream_audio(request: web.Request, tuning: Tuning, title: str) -> web.StreamResponse:
         headers = {

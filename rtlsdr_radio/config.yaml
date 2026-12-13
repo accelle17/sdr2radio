@@ -1,5 +1,5 @@
 name: RTL-SDR Radio
-version: "0.3.0"
+version: "0.4.0"
 slug: rtlsdr_radio
 description: Stream any frequency from RTL-SDR USB dongles at https://<home-assistant>:<port>/<MHz>, for browsers, Cast, Echo and Music Assistant
 url: https://github.com/accelle17/sdr2radio/tree/main/rtlsdr_radio
@@ -27,6 +27,15 @@ options:
   ppm: 0
   squelch: 0
   bitrate: 128
+  wfm_sample_rate: 200000
+  wfm_options: deemp
+  fm_sample_rate: 24000
+  fm_options: ""
+  am_sample_rate: 24000
+  am_options: ""
+  ssb_sample_rate: 12000
+  ssb_options: ""
+  extra_args: ""
   stations: []
   ssl: true
   certfile: fullchain.pem
@@ -40,10 +49,23 @@ schema:
   ppm: int(-500,500)
   squelch: int(0,1000)
   bitrate: list(64|96|128|160|192)
+  wfm_sample_rate: int(1000,3200000)
+  wfm_options: match(^[a-z, ]*$)?
+  fm_sample_rate: int(1000,3200000)
+  fm_options: match(^[a-z, ]*$)?
+  am_sample_rate: int(1000,3200000)
+  am_options: match(^[a-z, ]*$)?
+  ssb_sample_rate: int(1000,3200000)
+  ssb_options: match(^[a-z, ]*$)?
+  extra_args: str?
   stations:
     - name: str
       frequency: float(24,1766)
       mode: list(wfm|fm|am|usb|lsb)?
+      gain: match(^(auto|[0-9]+(\.[0-9]+)?)$)?
+      sample_rate: int(1000,3200000)?
+      squelch: int(0,1000)?
+      options: match(^[a-z, ]*$)?
   ssl: bool
   certfile: str
   keyfile: str
