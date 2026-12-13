@@ -1,7 +1,7 @@
 name: RTL-SDR Radio
-version: "0.2.0"
+version: "0.3.0"
 slug: rtlsdr_radio
-description: Stream any frequency from RTL-SDR USB dongles at https://<home-assistant>:<port>/<MHz>, for browsers, Cast, Echo and media players
+description: Stream any frequency from RTL-SDR USB dongles at https://<home-assistant>:<port>/<MHz>, for browsers, Cast, Echo and Music Assistant
 url: https://github.com/accelle17/sdr2radio/tree/main/rtlsdr_radio
 arch:
   - aarch64

@@ -21,5 +21,5 @@ CMD ["python3", "-u", "/app/server.py"]
 
 LABEL \
     io.hass.type="app" \
-    io.hass.version="0.2.0" \
+    io.hass.version="0.3.0" \
     io.hass.arch="aarch64|amd64"

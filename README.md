@@ -1,7 +1,7 @@
 # RTL-SDR Radio for Home Assistant
 
 A Home Assistant app (add-on) that turns RTL-SDR USB dongles into radio streams you can
-open in a browser, cast to speakers or add to media players:
+open in a browser, cast to speakers or add to Music Assistant:
 `https://<home-assistant>:8443/<frequency in MHz>`. With two dongles, two frequencies stream at once.
 
 ## Install
