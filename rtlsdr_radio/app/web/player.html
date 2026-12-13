@@ -64,9 +64,9 @@
   const $ = (id) => document.getElementById(id);
   const audio = $("audio"), playBtn = $("play"), statusEl = $("status");
   const params = new URLSearchParams(location.search);
-  const match = location.pathname.match(/^\/(\d+(?:\.\d+)?)\/?$/);
-  let freq = match ? parseFloat(match[1]) : null;
-  let mode = params.get("mode");
+  const match = location.pathname.match(/^\/(?:(wfm|fm|am|usb|lsb)\/)?(\d+(?:\.\d+)?)\/?$/);
+  let freq = match ? parseFloat(match[2]) : null;
+  let mode = (match && match[1]) || params.get("mode");
   let playing = false;
   let defaultMode = "wfm";
   function renderStations(list) {
@@ -89,9 +89,9 @@
     if (freq !== null) $("freqInput").value = fmt(freq);
     playBtn.disabled = freq === null;
     playBtn.textContent = playing ? "Stop" : "Play";
-    const q = mode && mode !== defaultMode ? `?mode=${mode}` : "";
+    const path = `/${mode || defaultMode}/${fmt(freq)}`;
     $("links").innerHTML = freq === null ? "" :
-      `Stream URL for Cast, Echo and players: <a href="/${fmt(freq)}.mp3${q}">${location.origin}/${fmt(freq)}.mp3${q}</a> · <a href="/${fmt(freq)}.m3u${q}">.m3u</a>`;
+      `Stream URL for Cast, Echo and Music Assistant: <a href="${path}.mp3">${location.origin}${path}.mp3</a> · <a href="${path}.m3u">.m3u</a>`;
     document.title = freq === null ? "RTL-SDR Radio" : `${fmt(freq)} MHz · RTL-SDR Radio`;
   }
 
@@ -113,7 +113,7 @@
 
   function go(newFreq, newMode) {
     freq = newFreq; mode = newMode || mode;
-    history.pushState(null, "", `/${fmt(freq)}${mode ? `?mode=${mode}` : ""}`);
+    history.pushState(null, "", `/${mode || defaultMode}/${fmt(freq)}`);
     render();
     if (playing) play();
   }

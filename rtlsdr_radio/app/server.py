@@ -1,10 +1,13 @@
 """RTL-SDR Radio: tune RTL-SDR dongles from the URL and stream the audio.
 
-    /<MHz>                 MP3 stream for speakers and players (Cast, Echo, VLC, ...);
+    /<MHz>                 MP3 stream for speakers and players (Cast, Echo,
+                           Music Assistant, VLC, ...);
                            browsers get the web player instead
     /<MHz>.mp3             always the MP3 stream
     /<MHz>/stream.mp3      always the MP3 stream
     /<MHz>.m3u             playlist with the stream URL
+    /<mode>/<MHz>[.mp3]    the same with the demodulation in the path,
+                           e.g. /am/118.3, /fm/162.55.mp3, /wfm/100.1
     /station/<name>        stream a preset from the "stations" option
     /playlist.m3u          playlist of all presets
     /api/status            JSON status
@@ -47,6 +50,7 @@ MIN_MHZ, MAX_MHZ = 24.0, 1766.0
 CHUNK = 4096
 IDLE_STOP_SECONDS = 2  # short grace so a page reload doesn't drop the tuner
 FREQ = r"[0-9]+(?:\.[0-9]+)?"
+ICY_METAINT = 16000
 
 # mode -> (rtl_fm -M value, rtl_fm sample rate, audio output rate)
 MODES = {
@@ -301,6 +305,13 @@ def validate(mhz: float, mode: str) -> Tuning:
     return Tuning(round(mhz, 6), mode)
 
 
+def icy_block(title: str) -> bytes:
+    """An ICY metadata block: a length byte (in 16-byte units) then padded text."""
+    text = f"StreamTitle='{title.replace(chr(39), '')}';".encode()[:255 * 16]
+    blocks = -(-len(text) // 16)
+    return bytes([blocks]) + text.ljust(blocks * 16, b"\0")
+
+
 def wants_html(request: web.Request) -> bool:
     """Browsers ask for text/html; speakers and media players don't."""
     return "text/html" in request.headers.get("Accept", "")
@@ -321,15 +332,14 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
     player_html = (WEB_DIR / "player.html").read_text()
 
     def tuning_from(request: web.Request) -> Tuning:
-        return validate(float(request.match_info["freq"]),
-                        request.query.get("mode", default_mode).lower())
+        mode = request.match_info.get("mode") or request.query.get("mode", default_mode)
+        return validate(float(request.match_info["freq"]), mode.lower())
 
     def base_url(request: web.Request) -> str:
         return f"{request.scheme}://{request.host}"
 
     def stream_url(request: web.Request, tuning: Tuning) -> str:
-        mode = "" if tuning.mode == default_mode else f"?mode={tuning.mode}"
-        return f"{base_url(request)}/{tuning.mhz:g}.mp3{mode}"
+        return f"{base_url(request)}/{tuning.mode}/{tuning.mhz:g}.mp3"
 
     async def stream_audio(request: web.Request, tuning: Tuning, title: str) -> web.StreamResponse:
         headers = {
@@ -341,17 +351,33 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
             "icy-br": str(int(options.get("bitrate", 128))),
             "X-Tuned-Frequency": f"{tuning.mhz:g}",
         }
+        # Music Assistant and most radio players ask for ICY metadata, which
+        # lets them show the station name as the "now playing" title.
+        metaint = ICY_METAINT if request.headers.get("Icy-MetaData") == "1" else 0
+        if metaint:
+            headers["icy-metaint"] = str(metaint)
         if request.method == "HEAD":  # players probing the content type
             return web.Response(headers=headers)
         tuner, queue = await pool.subscribe(tuning)
         response = web.StreamResponse(headers=headers)
+        meta = icy_block(f"{title} ({tuning.label()})" if title != tuning.label() else title)
+        until_meta = metaint
         try:
             await response.prepare(request)
             while True:
                 chunk = await queue.get()
                 if chunk is None:
                     break
-                await response.write(chunk)
+                if not metaint:
+                    await response.write(chunk)
+                    continue
+                while chunk:
+                    part, chunk = chunk[:until_meta], chunk[until_meta:]
+                    await response.write(part)
+                    until_meta -= len(part)
+                    if until_meta == 0:
+                        await response.write(meta)
+                        until_meta = metaint
         except (ConnectionResetError, asyncio.CancelledError):
             pass
         finally:
@@ -412,6 +438,13 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
     app.router.add_get(rf"/{{freq:{FREQ}}}.mp3", frequency_stream)
     app.router.add_get(rf"/{{freq:{FREQ}}}/stream.mp3", frequency_stream)
     app.router.add_get(rf"/{{freq:{FREQ}}}.m3u", frequency_m3u)
+    # Mode in the path, e.g. /am/118.3 or /fm/162.55.mp3: easiest for players
+    # such as Music Assistant that keep a URL but may drop the query string.
+    mode_re = "|".join(MODES)
+    app.router.add_get(rf"/{{mode:{mode_re}}}/{{freq:{FREQ}}}", frequency)
+    app.router.add_get(rf"/{{mode:{mode_re}}}/{{freq:{FREQ}}}/", frequency)
+    app.router.add_get(rf"/{{mode:{mode_re}}}/{{freq:{FREQ}}}.mp3", frequency_stream)
+    app.router.add_get(rf"/{{mode:{mode_re}}}/{{freq:{FREQ}}}.m3u", frequency_m3u)
 
     async def on_shutdown(_app: web.Application) -> None:
         await pool.close()

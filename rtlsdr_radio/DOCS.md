@@ -1,7 +1,7 @@
 # RTL-SDR Radio
 
-Stream any frequency your RTL-SDR USB dongles can receive, to a browser, a Cast
-speaker, an Echo or any media player that takes a stream URL.
+Stream any frequency your RTL-SDR USB dongles can receive to a browser, a Cast
+speaker, an Amazon Echo or Music Assistant.
 
 ## URLs
 
@@ -9,16 +9,29 @@ speaker, an Echo or any media player that takes a stream URL.
 | --- | --- |
 | `https://homeassistant.local:8443/100.1` | Broadcast FM at 100.1 MHz. Browsers get the web player; speakers and players get the MP3 stream. |
 | `https://homeassistant.local:8443/100.1.mp3` | Always the MP3 stream (best for players that look at the file extension) |
-| `https://homeassistant.local:8443/162.55.mp3?mode=fm` | NOAA weather radio (narrow FM) |
-| `https://homeassistant.local:8443/118.3.mp3?mode=am` | Airband (AM) |
+| `https://homeassistant.local:8443/wfm/100.1.mp3` | Broadcast FM, with the demodulation in the path |
+| `https://homeassistant.local:8443/fm/162.55.mp3` | NOAA weather radio (narrow FM) |
+| `https://homeassistant.local:8443/am/118.3.mp3` | Airband (AM) |
+| `https://homeassistant.local:8443/162.55.mp3?mode=fm` | The same as `/fm/162.55.mp3`, as a query string |
 | `https://homeassistant.local:8443/100.1.m3u` | An M3U playlist pointing to the stream |
 | `https://homeassistant.local:8443/station/<name>` | A preset from the **stations** option |
 | `https://homeassistant.local:8443/playlist.m3u` | An M3U playlist of all presets |
 | `http://homeassistant.local:8180/...` | The same streams over plain HTTP, for speakers that reject the certificate |
 | `/api/status` | What each dongle is tuned to and how many listeners it has |
 
-`mode` can be `wfm`, `fm`, `am`, `usb` or `lsb`. Without it, the **Default demodulation**
-option is used. Streams are 44.1 kHz stereo MP3, which every common speaker accepts.
+## Demodulation
+
+Pick the mode for what you are listening to, either in the path (`/am/118.3`) or as
+`?mode=am`. Without one, the **Default demodulation** option is used.
+
+| Mode | Use it for | rtl_fm settings |
+| --- | --- | --- |
+| `wfm` | Broadcast FM radio (88–108 MHz) | `-M wbfm -s 200k -r 48k`, de-emphasis on |
+| `fm` | Narrowband FM: NOAA weather, PMR/FRS, amateur repeaters, marine VHF | `-M fm -s 24k` |
+| `am` | Airband (118–137 MHz), AM broadcast via an upconverter, CB | `-M am -s 24k` |
+| `usb`, `lsb` | Single sideband (amateur HF via an upconverter) | `-M usb`/`-M lsb -s 12k` |
+
+The audio is always resampled to 44.1 kHz stereo MP3, which every common speaker accepts.
 
 ## Sharing and multiple dongles
 
@@ -51,11 +64,12 @@ so set up a certificate (for example with the Let's Encrypt or DuckDNS app) and 
 `https://<your-domain>:8443/100.1.mp3`. Play it through an integration that can send a
 stream URL to Echo, such as Music Assistant.
 
-**Music Assistant.** Add the URLs as radio stations (`/100.1.mp3` or `/station/<name>`),
-then play them on any player Music Assistant supports.
-
-**Plex.** Plex has no built-in way to add a custom radio stream URL. The `.m3u` playlists
-work in VLC, foobar2000, Kodi and most other players; Plex needs a separate M3U bridge.
+**Music Assistant.** Open **Radio**, click the add icon in the top right corner and paste
+a stream URL, for example `http://192.168.1.10:8180/fm/162.55.mp3` or
+`http://192.168.1.10:8180/station/noaa-weather`. Use the plain HTTP port unless you have a
+trusted certificate. The stream sends ICY metadata, so Music Assistant shows the station
+name and frequency as the title. Music Assistant can then play it on any of its players,
+including Cast and Echo.
 
 ## Options
 
