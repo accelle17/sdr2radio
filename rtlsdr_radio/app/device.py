@@ -126,3 +126,27 @@ def resolve_device(setting: str) -> str:
         f"{path} is not a supported RTL-SDR dongle. Supported dongles found: "
         + (", ".join(f"/dev/bus/usb/{b:03d}/{a:03d}" for b, a, _, _ in devices)
            or "none"))
+
+
+def resolve_devices(settings: list[str]) -> list[tuple[str, str]]:
+    """Return (rtl_fm -d value, label) for every dongle the app should use.
+
+    With no configured devices, every supported dongle found on USB is used.
+    """
+    settings = [s for s in (settings or []) if str(s).strip()]
+    if settings:
+        return [(resolve_device(s), s) for s in settings]
+    try:
+        found = list_rtlsdr_devices()
+    except OSError as err:
+        _LOGGER.warning("Could not list USB devices (%s); trying dongle 0", err)
+        found = []
+    if not found:
+        _LOGGER.warning("No RTL-SDR dongle found on USB yet; trying dongle 0")
+        return [("0", "dongle 0")]
+    devices = []
+    for index, (bus, addr, vid, pid) in enumerate(found):
+        label = f"/dev/bus/usb/{bus:03d}/{addr:03d}"
+        _LOGGER.info("Found RTL-SDR %04x:%04x at %s (index %d)", vid, pid, label, index)
+        devices.append((str(index), label))
+    return devices

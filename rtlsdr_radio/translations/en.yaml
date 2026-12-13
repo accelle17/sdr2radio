@@ -1,7 +1,7 @@
 configuration:
-  device:
-    name: RTL-SDR dongle
-    description: The USB device node of the dongle, for example /dev/bus/usb/001/004.
+  devices:
+    name: RTL-SDR dongles
+    description: USB device nodes of the dongles to use, for example /dev/bus/usb/001/004. Leave empty to use every RTL-SDR dongle found.
   modulation:
     name: Default demodulation
     description: Used when the URL has no ?mode= (wfm for broadcast FM, fm for narrowband, am, usb, lsb).
@@ -16,6 +16,9 @@ configuration:
     description: 0 disables squelch. Ignored for wfm.
   bitrate:
     name: MP3 bitrate (kbps)
+  stations:
+    name: Stations
+    description: "Presets streamed at /station/<name> and listed in /playlist.m3u. Each has a name, a frequency in MHz and an optional mode."
   ssl:
     name: Use HTTPS
     description: Serve over HTTPS. Uses the certificate in /ssl, or a self-signed one if none is found.
@@ -28,4 +31,5 @@ configuration:
   log_level:
     name: Log level
 network:
-  8443/tcp: Web player port
+  8443/tcp: Web player and HTTPS streams
+  8180/tcp: Plain HTTP streams for speakers
