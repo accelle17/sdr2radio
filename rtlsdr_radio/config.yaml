@@ -1,7 +1,7 @@
 name: RTL-SDR Radio
-version: "0.1.0"
+version: "0.2.0"
 slug: rtlsdr_radio
-description: Listen to any frequency on an RTL-SDR USB dongle from your browser at https://<home-assistant>:<port>/<MHz>
+description: Stream any frequency from RTL-SDR USB dongles at https://<home-assistant>:<port>/<MHz>, for browsers, Cast, Echo and media players
 url: https://github.com/accelle17/sdr2radio/tree/main/rtlsdr_radio
 arch:
   - aarch64
@@ -9,32 +9,41 @@ arch:
 init: true
 startup: application
 boot: auto
-# Raw USB access so librtlsdr can open the dongle; the "device" option picks which one.
+# Raw USB access so librtlsdr can open the dongles; the "devices" option picks which ones.
 usb: true
 map:
   - type: ssl
 ports:
   8443/tcp: 8443
+  8180/tcp: 8180
 ports_description:
-  8443/tcp: Web player (open /<frequency in MHz>, e.g. /100.1)
+  8443/tcp: Web player and HTTPS streams (open /<frequency in MHz>, e.g. /100.1)
+  8180/tcp: Plain HTTP streams for speakers (Cast, Echo) when HTTPS uses a self-signed certificate
 webui: "[PROTO:ssl]://[HOST]:[PORT:8443]/"
 options:
+  devices: []
   modulation: wfm
   gain: auto
   ppm: 0
   squelch: 0
   bitrate: 128
+  stations: []
   ssl: true
   certfile: fullchain.pem
   keyfile: privkey.pem
   log_level: info
 schema:
-  device: device(subsystem=usb)?
+  devices:
+    - device(subsystem=usb)
   modulation: list(wfm|fm|am|usb|lsb)
   gain: match(^(auto|[0-9]+(\.[0-9]+)?)$)
   ppm: int(-500,500)
   squelch: int(0,1000)
   bitrate: list(64|96|128|160|192)
+  stations:
+    - name: str
+      frequency: float(24,1766)
+      mode: list(wfm|fm|am|usb|lsb)?
   ssl: bool
   certfile: str
   keyfile: str

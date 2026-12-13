@@ -25,6 +25,10 @@
   input { flex: 1; min-width: 0; }
   #status { min-height: 1.4em; color: var(--muted); font-size: 14px; text-align: center; }
   #status.error { color: #db4437; }
+  .links { text-align: center; font-size: 13px; margin-top: 12px; color: var(--muted); }
+  .links a { color: var(--accent); }
+  #stations { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 12px; }
+  #stations button { font-size: 13px; padding: 6px 10px; }
   audio { display: none; }
 </style>
 </head>
@@ -51,6 +55,8 @@
     <button type="submit">Tune</button>
   </form>
   <div id="status"></div>
+  <div id="stations"></div>
+  <div class="links" id="links"></div>
   <audio id="audio" preload="none"></audio>
 </main>
 <script>
@@ -62,6 +68,16 @@
   let freq = match ? parseFloat(match[1]) : null;
   let mode = params.get("mode");
   let playing = false;
+  let defaultMode = "wfm";
+  function renderStations(list) {
+    const box = $("stations"); box.innerHTML = "";
+    (list || []).forEach((st) => {
+      const b = document.createElement("button");
+      b.textContent = st.name;
+      b.addEventListener("click", () => { go(st.frequency_mhz, st.mode); if (!playing) play(); });
+      box.appendChild(b);
+    });
+  }
 
   const setStatus = (text, isError = false) => { statusEl.textContent = text; statusEl.classList.toggle("error", isError); };
   const fmt = (f) => (Math.round(f * 1e6) / 1e6).toString();
@@ -73,6 +89,9 @@
     if (freq !== null) $("freqInput").value = fmt(freq);
     playBtn.disabled = freq === null;
     playBtn.textContent = playing ? "Stop" : "Play";
+    const q = mode && mode !== defaultMode ? `?mode=${mode}` : "";
+    $("links").innerHTML = freq === null ? "" :
+      `Stream URL for Cast, Echo and players: <a href="/${fmt(freq)}.mp3${q}">${location.origin}/${fmt(freq)}.mp3${q}</a> · <a href="/${fmt(freq)}.m3u${q}">.m3u</a>`;
     document.title = freq === null ? "RTL-SDR Radio" : `${fmt(freq)} MHz · RTL-SDR Radio`;
   }
 
@@ -106,8 +125,10 @@
     playing = false; render();
     try {
       const s = await (await fetch("/api/status")).json();
-      if (s.error) setStatus(s.error, true);
-      else if (s.tuned && s.frequency_mhz !== freq) setStatus(`Someone else tuned the dongle to ${fmt(s.frequency_mhz)} MHz`, true);
+      const mine = s.tuners.find((t) => t.tuned && t.frequency_mhz === freq);
+      const broken = s.tuners.find((t) => t.error);
+      if (!mine && broken) setStatus(broken.error, true);
+      else if (!mine) setStatus("Another listener took the dongle for a different frequency", true);
       else setStatus("The stream stopped. Press Play to retry.", true);
     } catch { setStatus("Lost connection to the app", true); }
   };
@@ -127,8 +148,11 @@
   window.addEventListener("popstate", () => location.reload());
 
   fetch("/api/status").then((r) => r.json()).then((s) => {
+    defaultMode = s.default_mode;
     mode = mode || s.default_mode;
-    if (freq === null && s.tuned) { freq = s.frequency_mhz; mode = s.mode; }
+    const busy = s.tuners.find((t) => t.tuned);
+    if (freq === null && busy) { freq = busy.frequency_mhz; mode = busy.mode; }
+    renderStations(s.stations);
     render();
     if (freq === null) setStatus("Enter a frequency to start");
     else play();

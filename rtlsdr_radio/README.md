@@ -1,4 +1,4 @@
 # RTL-SDR Radio
 
-Tune an RTL-SDR USB dongle from the URL and listen in your browser:
+Tune RTL-SDR USB dongles from the URL and stream to browsers, Cast, Echo and media players:
 `https://<home-assistant>:8443/<frequency in MHz>`. See DOCS.md.
