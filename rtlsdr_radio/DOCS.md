@@ -24,20 +24,39 @@ speaker, an Amazon Echo or Music Assistant.
 Pick the mode for what you are listening to, either in the path (`/am/118.3`) or as
 `?mode=am`. Without one, the **Default demodulation** option is used.
 
-| Mode | Use it for | rtl_fm settings |
+| Mode | Use it for | rtl_fm defaults (change in the options) |
 | --- | --- | --- |
-| `wfm` | Broadcast FM radio (88–108 MHz) | `-M wbfm -s 200k -r 48k`, de-emphasis on |
-| `fm` | Narrowband FM: NOAA weather, PMR/FRS, amateur repeaters, marine VHF | `-M fm -s 24k` |
-| `am` | Airband (118–137 MHz), AM broadcast via an upconverter, CB | `-M am -s 24k` |
-| `usb`, `lsb` | Single sideband (amateur HF via an upconverter) | `-M usb`/`-M lsb -s 12k` |
+| `wfm` | Broadcast FM radio (88–108 MHz) | `-M wbfm -s 200000 -E deemp` |
+| `fm` | Narrowband FM: NOAA weather, PMR/FRS, amateur repeaters, marine VHF | `-M fm -s 24000` |
+| `am` | Airband (118–137 MHz), AM broadcast via an upconverter, CB | `-M am -s 24000` |
+| `usb`, `lsb` | Single sideband (amateur HF via an upconverter) | `-M usb`/`-M lsb -s 12000` |
 
-The audio is always resampled to 44.1 kHz stereo MP3, which every common speaker accepts.
+rtl_fm's output is resampled to 44.1 kHz stereo MP3, which every common speaker accepts.
+
+## rtl_fm settings
+
+Each setting comes from the app options and can be overridden for one URL or one preset:
+
+| URL parameter | rtl_fm flag | Option it overrides | Example |
+| --- | --- | --- | --- |
+| `gain` | `-g` | `gain` | `?gain=40.2` or `?gain=auto` |
+| `sample_rate` (or `bw`) | `-s` (the bandwidth) | `<mode>_sample_rate` | `/fm/162.55.mp3?bw=12500` |
+| `squelch` | `-l` | `squelch` (never used for `wfm`) | `/am/118.3.mp3?squelch=40` |
+| `options` | `-E` flags: `deemp`, `dc`, `edge`, `direct`, `offset` | `<mode>_options` | `/am/118.3.mp3?options=dc,offset`, or `options=none` |
+
+`extra_args` (options only, not URLs) adds any other rtl_fm arguments, such as `-A fast -F 9`.
+`ppm` (options only) is the dongle's frequency correction.
+
+URL parameters can be combined: `/am/118.3.mp3?gain=38.6&bw=12000&squelch=30&options=dc`.
 
 ## Sharing and multiple dongles
 
 Each dongle plays one frequency at a time.
 
-- Everyone listening to the same frequency shares one stream.
+- Everyone listening to the same frequency and mode shares one stream and one dongle, even
+  if many Cast speakers connect at the same moment. Speakers that join a frequency already
+  playing get its current settings (gain, bandwidth, …): a different `?gain=` on the URL never
+  takes a second dongle.
 - A new frequency goes to a **free** dongle, so with two dongles two frequencies can play at once.
 - When every dongle is busy, the dongle with the fewest listeners is retuned to the new
   frequency, and the streams of its old listeners stop.
@@ -80,8 +99,11 @@ including Cast and Echo.
 | `gain` | `auto` or a tuner gain in dB, such as `40.2`. |
 | `ppm` | Frequency correction for the dongles' crystals. |
 | `squelch` | `0` disables squelch. Not used for `wfm`. |
+| `wfm_sample_rate`, `fm_sample_rate`, `am_sample_rate`, `ssb_sample_rate` | rtl_fm `-s` (bandwidth) per mode, in Hz. `ssb` covers `usb` and `lsb`. |
+| `wfm_options`, `fm_options`, `am_options`, `ssb_options` | rtl_fm `-E` flags per mode, comma-separated (`deemp`, `dc`, `edge`, `direct`, `offset`). |
+| `extra_args` | Extra rtl_fm arguments for every command, e.g. `-A fast`. Don't add `-d`, `-f` or an output. |
 | `bitrate` | MP3 bitrate in kbps. |
-| `stations` | Presets, each with `name`, `frequency` (MHz) and optional `mode`. |
+| `stations` | Presets, each with `name`, `frequency` (MHz) and optional `mode`, `gain`, `sample_rate`, `squelch` and `options`. |
 | `ssl` | Serve port 8443 over HTTPS. Uses `certfile`/`keyfile` from `/ssl`; if they are missing, a self-signed certificate is created and your browser shows a warning the first time. Port 8180 is always plain HTTP. |
 | `certfile`, `keyfile` | Certificate and key file names in `/ssl`. |
 | `log_level` | `debug` logs the exact `rtl_fm` command and its output. |
@@ -95,6 +117,13 @@ stations:
   - name: NOAA Weather
     frequency: 162.55
     mode: fm
+    sample_rate: 12500
+    squelch: 0
+  - name: Tower
+    frequency: 118.3
+    mode: am
+    gain: "38.6"
+    options: dc
 ```
 
 The ports can be changed, or port 8180 turned off, under the app's **Network** section.

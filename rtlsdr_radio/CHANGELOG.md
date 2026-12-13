@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+- rtl_fm settings as options: sample rate/bandwidth and `-E` flags (deemp, dc, edge, direct, offset) per mode, plus `extra_args`.
+- Per-URL and per-preset overrides: `gain`, `sample_rate`/`bw`, `squelch`, `options`.
+- Listeners on the same frequency and mode always share one dongle, even if their URL settings differ (the running settings win).
+- `/api/status` shows each dongle's current rtl_fm settings.
+
 ## 0.3.0
 
 - Demodulation in the path: `/am/118.3`, `/fm/162.55.mp3`, `/wfm/100.1`. `?mode=` still works.
