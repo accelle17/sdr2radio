@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0
+
+- Linger: a dongle stays tuned for `linger_seconds` (default 15) after the last listener leaves, so reconnecting speakers get it straight back.
+- Busy handling: when every dongle is in use, new listeners get a short busy tone (`when_busy: tone`, default) or HTTP 503 (`error`) instead of cutting someone off. `take_over` keeps the old behaviour.
+- Built-in Metro Manila FM presets (`builtin_stations: ph_metro_manila`, 26 stations).
+- PLS playlists next to M3U for every frequency, preset and the full preset list.
+- `/api/homeassistant/script.yaml`: a script that plays any preset on a Music Assistant player. `/api/stations.json`: the presets in Radio Browser's format.
+
 ## 0.5.0
 
 - `whitelist` and `blacklist` options pick which dongles the app may use, by serial number, USB port, bus:address or device path.

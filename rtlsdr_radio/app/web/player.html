@@ -91,7 +91,7 @@
     playBtn.textContent = playing ? "Stop" : "Play";
     const path = `/${mode || defaultMode}/${fmt(freq)}`;
     $("links").innerHTML = freq === null ? "" :
-      `Stream URL for Cast, Echo and Music Assistant: <a href="${path}.mp3">${location.origin}${path}.mp3</a> · <a href="${path}.m3u">.m3u</a>`;
+      `Stream URL for Cast, Echo and Music Assistant: <a href="${path}.mp3">${location.origin}${path}.mp3</a> · <a href="${path}.m3u">.m3u</a> · <a href="${path}.pls">.pls</a>`;
     document.title = freq === null ? "RTL-SDR Radio" : `${fmt(freq)} MHz · RTL-SDR Radio`;
   }
 
@@ -127,7 +127,10 @@
       const s = await (await fetch("/api/status")).json();
       const mine = s.tuners.find((t) => t.tuned && t.frequency_mhz === freq);
       const broken = s.tuners.find((t) => t.error);
+      const busy = s.tuners.filter((t) => t.tuned && t.listeners > 0);
       if (!mine && broken) setStatus(broken.error, true);
+      else if (!mine && busy.length === s.tuners.length)
+        setStatus(`All dongles are busy (${busy.map((t) => `${fmt(t.frequency_mhz)} MHz`).join(", ")}). Try again when someone stops listening.`, true);
       else if (!mine) setStatus("Another listener took the dongle for a different frequency", true);
       else setStatus("The stream stopped. Press Play to retry.", true);
     } catch { setStatus("Lost connection to the app", true); }

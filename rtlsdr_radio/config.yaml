@@ -1,5 +1,5 @@
 name: RTL-SDR Radio
-version: "0.5.0"
+version: "0.6.0"
 slug: rtlsdr_radio
 description: Stream any frequency from RTL-SDR USB dongles at https://<home-assistant>:<port>/<MHz>, for browsers, Cast, Echo and Music Assistant
 url: https://github.com/accelle17/sdr2radio/tree/main/rtlsdr_radio
@@ -38,6 +38,9 @@ options:
   ssb_sample_rate: 12000
   ssb_options: ""
   extra_args: ""
+  linger_seconds: 15
+  when_busy: tone
+  builtin_stations: ph_metro_manila
   stations: []
   ssl: true
   certfile: fullchain.pem
@@ -64,6 +67,9 @@ schema:
   ssb_sample_rate: int(1000,3200000)
   ssb_options: match(^[a-z, ]*$)?
   extra_args: str?
+  linger_seconds: int(0,600)
+  when_busy: list(tone|error|take_over)
+  builtin_stations: list(ph_metro_manila|none)
   stations:
     - name: str
       frequency: float(24,1766)

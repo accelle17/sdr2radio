@@ -5,17 +5,24 @@
                            browsers get the web player instead
     /<MHz>.mp3             always the MP3 stream
     /<MHz>/stream.mp3      always the MP3 stream
-    /<MHz>.m3u             playlist with the stream URL
+    /<MHz>.m3u, /<MHz>.pls playlists with the stream URL
     /<mode>/<MHz>[.mp3]    the same with the demodulation in the path,
                            e.g. /am/118.3, /fm/162.55.mp3, /wfm/100.1
-    /station/<name>        stream a preset from the "stations" option
-    /playlist.m3u          playlist of all presets
+    /station/<name>[.mp3|.m3u|.pls]
+                           a preset (built-in pack or the "stations" option)
+    /playlist.m3u, /playlist.pls
+                           playlists of all presets
+    /api/stations.json     presets in Radio Browser's station format
+    /api/homeassistant/script.yaml
+                           a Home Assistant script to play presets via Music Assistant
     /api/status            JSON status
 
 Each dongle plays one frequency at a time. Listeners on the same frequency
-share a stream. A new frequency goes to a free dongle; when every dongle is
-busy, the one with the fewest listeners is retuned. A dongle stops shortly
-after its last listener leaves.
+share a stream. A new frequency goes to a free dongle. When every dongle is
+busy, the "when_busy" option decides: play a short busy tone (default), answer
+503, or retune the dongle with the fewest listeners. A dongle keeps its
+frequency for "linger_seconds" after its last listener leaves, so speakers that
+reconnect (Cast does) get the same dongle back.
 """
 
 from __future__ import annotations
@@ -50,7 +57,8 @@ FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 # Supported tuning range of common R820T/R828D dongles, in MHz.
 MIN_MHZ, MAX_MHZ = 24.0, 1766.0
 CHUNK = 4096
-IDLE_STOP_SECONDS = 2  # short grace so a page reload doesn't drop the tuner
+STATIONS_DIR = Path(__file__).with_name("stations")
+BUSY_POLICIES = ("tone", "error", "take_over")
 FREQ = r"[0-9]+(?:\.[0-9]+)?"
 ICY_METAINT = 16000
 
@@ -85,6 +93,9 @@ def load_options() -> dict:
         "bitrate": 128,
         "extra_args": "",
         **MODE_DEFAULTS,
+        "linger_seconds": 15,
+        "when_busy": "tone",
+        "builtin_stations": "ph_metro_manila",
         "stations": [],
         "ssl": True,
         "certfile": "fullchain.pem",
@@ -257,7 +268,7 @@ class Tuner:
             self.listeners.discard(queue)
 
     async def _stop_when_idle(self) -> None:
-        await asyncio.sleep(IDLE_STOP_SECONDS)
+        await asyncio.sleep(max(0, int(self.options.get("linger_seconds", 15))))
         async with self._lock:
             if not self.listeners:
                 _LOGGER.info("%s: no listeners, stopping", self.label)
@@ -300,11 +311,21 @@ class Tuner:
         }
 
 
+class AllBusy(Exception):
+    """Every dongle is playing another frequency to someone."""
+
+    def __init__(self, tuners: list[Tuner]) -> None:
+        self.playing = [t.tuning.label() for t in tuners if t.tuning]
+        super().__init__("All RTL-SDR dongles are busy" + (
+            f" (playing {', '.join(self.playing)})" if self.playing else ""))
+
+
 class TunerPool:
     """Picks which dongle serves a frequency."""
 
-    def __init__(self, tuners: list[Tuner]) -> None:
+    def __init__(self, tuners: list[Tuner], when_busy: str = "tone") -> None:
         self.tuners = tuners
+        self.when_busy = when_busy if when_busy in BUSY_POLICIES else "tone"
         self._lock = asyncio.Lock()
 
     def _pick(self, tuning: Tuning) -> Tuner:
@@ -316,9 +337,15 @@ class TunerPool:
         free = [t for t in self.tuners if t.free]
         if free:
             return min(free, key=lambda t: (t.running, t.started_at))
-        # 3. Every dongle is busy: retune the one with the fewest listeners
-        #    (oldest broadcast on a tie). Its listeners' streams end.
-        return min(self.tuners, key=lambda t: (len(t.listeners), t.started_at))
+        # 3. Every dongle is busy. Only with when_busy=take_over do we retune
+        #    the one with the fewest listeners (oldest broadcast on a tie),
+        #    which ends its listeners' streams.
+        if self.when_busy != "take_over":
+            raise AllBusy(self.tuners)
+        victim = min(self.tuners, key=lambda t: (len(t.listeners), t.started_at))
+        _LOGGER.info("All dongles busy: %s stops %s for %s", victim.label,
+                     victim.tuning.label() if victim.tuning else "?", tuning.label())
+        return victim
 
     async def subscribe(self, tuning: Tuning) -> tuple[Tuner, asyncio.Queue]:
         async with self._lock:
@@ -406,12 +433,38 @@ def wants_html(request: web.Request) -> bool:
     return "text/html" in request.headers.get("Accept", "")
 
 
+def load_builtin_stations(options: dict) -> list[dict]:
+    pack = str(options.get("builtin_stations") or "none")
+    if pack == "none":
+        return []
+    path = STATIONS_DIR / f"{pack}.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))["stations"]
+    except (OSError, ValueError, KeyError) as err:
+        _LOGGER.warning("Could not load built-in stations %r: %s", pack, err)
+        return []
+
+
+def make_busy_tone() -> bytes | None:
+    """Three seconds of a busy signal (480 + 620 Hz, on/off every half second) as MP3."""
+    try:
+        return subprocess.run(
+            [FFMPEG, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+             "aevalsrc='0.25*(sin(2*PI*480*t)+sin(2*PI*620*t))*lt(mod(t,1),0.5)':s=44100:d=3",
+             "-ac", "2", "-f", "mp3", "-b:a", "128k", "pipe:1"],
+            check=True, capture_output=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError) as err:
+        _LOGGER.warning("Could not make the busy tone (%s); answering 503 instead", err)
+        return None
+
+
 def build_app(pool: TunerPool, options: dict) -> web.Application:
     default_mode = options.get("modulation", "wfm")
     if default_mode not in MODES:
         default_mode = "wfm"
-    stations = {}
-    for station in options.get("stations") or []:
+    # Presets: a built-in pack first, then the user's own (which win on a name clash).
+    stations: dict[str, tuple[str, Tuning]] = {}
+    for station in load_builtin_stations(options) + list(options.get("stations") or []):
         try:
             name = str(station["name"])
             stations[slugify(name)] = (name, validate(
@@ -419,7 +472,9 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
                 options, {k: station.get(k) for k in OVERRIDE_KEYS}))
         except (KeyError, ValueError, web.HTTPException) as err:
             _LOGGER.warning("Skipping station %r: %s", station, getattr(err, "text", err))
+    _LOGGER.info("%d station preset(s) loaded", len(stations))
     player_html = (WEB_DIR / "player.html").read_text()
+    busy_tone = make_busy_tone() if pool.when_busy == "tone" else None
 
     def tuning_from(request: web.Request) -> Tuning:
         mode = request.match_info.get("mode") or request.query.get("mode", default_mode)
@@ -450,7 +505,19 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
             headers["icy-metaint"] = str(metaint)
         if request.method == "HEAD":  # players probing the content type
             return web.Response(headers=headers)
-        tuner, queue = await pool.subscribe(tuning)
+        try:
+            tuner, queue = await pool.subscribe(tuning)
+        except AllBusy as busy:
+            _LOGGER.info("Busy: %s requested %s", busy, tuning.label())
+            if busy_tone:
+                # A short busy signal plays and ends, which speakers handle
+                # far better than an HTTP error.
+                return web.Response(body=busy_tone, headers={
+                    "Content-Type": "audio/mpeg", "Cache-Control": "no-cache, no-store",
+                    "X-SDR-Busy": "1", "icy-name": "All RTL-SDR dongles busy"})
+            raise web.HTTPServiceUnavailable(
+                text=f"{busy}. Try again when a listener stops.",
+                headers={"Retry-After": "15", "X-SDR-Busy": "1"}) from None
         response = web.StreamResponse(headers=headers)
         meta = icy_block(f"{title} ({tuning.label()})" if title != tuning.label() else title)
         until_meta = metaint
@@ -476,11 +543,20 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
             await tuner.unsubscribe(queue)
         return response
 
-    def playlist(entries: list[tuple[str, str]]) -> web.Response:
+    def playlist(entries: list[tuple[str, str]], kind: str) -> web.Response:
+        if kind == "pls":
+            lines = ["[playlist]"]
+            for n, (title, url) in enumerate(entries, 1):
+                lines += [f"File{n}={url}", f"Title{n}={title}", f"Length{n}=-1"]
+            lines += [f"NumberOfEntries={len(entries)}", "Version=2"]
+            return web.Response(text="\n".join(lines) + "\n", content_type="audio/x-scpls")
         lines = ["#EXTM3U"]
         for title, url in entries:
             lines += [f"#EXTINF:-1,{title}", url]
         return web.Response(text="\n".join(lines) + "\n", content_type="audio/x-mpegurl")
+
+    def station_url(request: web.Request, slug: str) -> str:
+        return f"{base_url(request)}/station/{slug}.mp3"
 
     async def index(request: web.Request) -> web.Response:
         return web.Response(text=player_html, content_type="text/html")
@@ -495,20 +571,75 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
         tuning = tuning_from(request)
         return await stream_audio(request, tuning, tuning.label())
 
-    async def frequency_m3u(request: web.Request) -> web.Response:
+    async def frequency_playlist(request: web.Request) -> web.Response:
         tuning = tuning_from(request)
-        return playlist([(tuning.label(), stream_url(request, tuning))])
+        return playlist([(tuning.label(), stream_url(request, tuning))], request.match_info["kind"])
 
     async def station(request: web.Request) -> web.StreamResponse:
-        slug = slugify(request.match_info["name"].removesuffix(".mp3"))
+        raw = request.match_info["name"]
+        base, _, ext = raw.rpartition(".")
+        if ext not in ("mp3", "m3u", "pls"):
+            base, ext = raw, "mp3"
+        slug = slugify(base)
         if slug not in stations:
-            raise web.HTTPNotFound(text=f"No station named {request.match_info['name']!r}")
+            raise web.HTTPNotFound(text=f"No station named {raw!r}")
         name, tuning = stations[slug]
+        if ext in ("m3u", "pls"):
+            return playlist([(name, station_url(request, slug))], ext)
         return await stream_audio(request, tuning, name)
 
-    async def stations_m3u(request: web.Request) -> web.Response:
-        return playlist([(name, f"{base_url(request)}/station/{slug}.mp3")
-                         for slug, (name, _) in stations.items()])
+    async def stations_playlist(request: web.Request) -> web.Response:
+        return playlist([(name, station_url(request, slug)) for slug, (name, _) in stations.items()],
+                        request.match_info["kind"])
+
+    async def stations_json(request: web.Request) -> web.Response:
+        """Presets in Radio Browser's station format, for tools that import it."""
+        return web.json_response([{
+            "stationuuid": slug, "name": name,
+            "url": station_url(request, slug), "url_resolved": station_url(request, slug),
+            "homepage": base_url(request), "favicon": "",
+            "tags": f"rtl-sdr,{tuning.mode},{tuning.mhz:g} mhz",
+            "codec": "MP3", "bitrate": int(options.get("bitrate", 128)), "hls": 0,
+            "frequency_mhz": tuning.mhz, "mode": tuning.mode,
+        } for slug, (name, tuning) in stations.items()])
+
+    async def ha_script(request: web.Request) -> web.Response:
+        """A ready-to-paste Home Assistant script: pick a player and a preset."""
+        q = json.dumps
+        lines = [
+            "# Paste into scripts.yaml (or a new script in YAML mode).",
+            "# Plays an RTL-SDR preset through Music Assistant on any of its players.",
+            "sdr_radio_play:",
+            "  alias: Play SDR radio station",
+            "  icon: mdi:radio-tower",
+            "  mode: restart",
+            "  fields:",
+            "    player:",
+            "      name: Player",
+            "      required: true",
+            "      selector:",
+            "        entity:",
+            "          domain: media_player",
+            "          integration: music_assistant",
+            "    station:",
+            "      name: Station",
+            "      required: true",
+            "      selector:",
+            "        select:",
+            "          options:",
+        ]
+        for slug, (name, _) in stations.items():
+            lines += [f"            - label: {q(name)}", f"              value: {q(station_url(request, slug))}"]
+        lines += [
+            "  sequence:",
+            "    - action: music_assistant.play_media",
+            "      target:",
+            "        entity_id: \"{{ player }}\"",
+            "      data:",
+            "        media_id: \"{{ station }}\"",
+            "        media_type: radio",
+        ]
+        return web.Response(text="\n".join(lines) + "\n", content_type="text/yaml")
 
     async def status(request: web.Request) -> web.Response:
         return web.json_response({
@@ -518,25 +649,29 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
             "range_mhz": [MIN_MHZ, MAX_MHZ],
             "stations": [{"name": name, "slug": slug, "frequency_mhz": t.mhz, "mode": t.mode}
                          for slug, (name, t) in stations.items()],
+            "when_busy": pool.when_busy,
+            "linger_seconds": int(options.get("linger_seconds", 15)),
         })
 
     app = web.Application()
     app.router.add_get("/", index)
     app.router.add_get("/api/status", status)
-    app.router.add_get("/playlist.m3u", stations_m3u)
+    app.router.add_get(r"/playlist.{kind:m3u|pls}", stations_playlist)
+    app.router.add_get("/api/stations.json", stations_json)
+    app.router.add_get("/api/homeassistant/script.yaml", ha_script)
     app.router.add_get("/station/{name}", station)
     app.router.add_get(rf"/{{freq:{FREQ}}}", frequency)
     app.router.add_get(rf"/{{freq:{FREQ}}}/", frequency)
     app.router.add_get(rf"/{{freq:{FREQ}}}.mp3", frequency_stream)
     app.router.add_get(rf"/{{freq:{FREQ}}}/stream.mp3", frequency_stream)
-    app.router.add_get(rf"/{{freq:{FREQ}}}.m3u", frequency_m3u)
+    app.router.add_get(rf"/{{freq:{FREQ}}}.{{kind:m3u|pls}}", frequency_playlist)
     # Mode in the path, e.g. /am/118.3 or /fm/162.55.mp3: easiest for players
     # such as Music Assistant that keep a URL but may drop the query string.
     mode_re = "|".join(MODES)
     app.router.add_get(rf"/{{mode:{mode_re}}}/{{freq:{FREQ}}}", frequency)
     app.router.add_get(rf"/{{mode:{mode_re}}}/{{freq:{FREQ}}}/", frequency)
     app.router.add_get(rf"/{{mode:{mode_re}}}/{{freq:{FREQ}}}.mp3", frequency_stream)
-    app.router.add_get(rf"/{{mode:{mode_re}}}/{{freq:{FREQ}}}.m3u", frequency_m3u)
+    app.router.add_get(rf"/{{mode:{mode_re}}}/{{freq:{FREQ}}}.{{kind:m3u|pls}}", frequency_playlist)
 
     async def on_shutdown(_app: web.Application) -> None:
         await pool.close()
@@ -574,7 +709,8 @@ async def main() -> None:
         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     devices = resolve_devices(options.get("devices") or [], options.get("whitelist") or [],
                               options.get("blacklist") or [])
-    pool = TunerPool([Tuner(options, index, label) for index, label in devices])
+    pool = TunerPool([Tuner(options, index, label) for index, label in devices],
+                     str(options.get("when_busy", "tone")))
     _LOGGER.info("Using %d dongle(s): %s", len(devices), "; ".join(l for _, l in devices))
     app = build_app(pool, options)
     context = ssl_context(options)

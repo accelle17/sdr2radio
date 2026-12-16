@@ -49,9 +49,18 @@ configuration:
   extra_args:
     name: Extra rtl_fm arguments
     description: "Added to every rtl_fm command, for example -A fast -F 9. Don't add -d, -f or an output file."
+  linger_seconds:
+    name: Linger time (seconds)
+    description: Keep a dongle on its frequency this long after the last listener leaves, so speakers that reconnect (Cast does) get it straight back. 0 stops at once.
+  when_busy:
+    name: When all dongles are busy
+    description: "tone: play a short busy signal (best for speakers). error: answer HTTP 503. take_over: retune the dongle with the fewest listeners, cutting them off."
+  builtin_stations:
+    name: Built-in station presets
+    description: "ph_metro_manila: the Metro Manila FM stations. none: only your own stations."
   stations:
     name: Stations
-    description: "Presets streamed at /station/<name> and listed in /playlist.m3u. Each has a name, a frequency in MHz and an optional mode."
+    description: "Your presets, streamed at /station/<name> and listed in /playlist.m3u and /playlist.pls. Each has a name, a frequency in MHz and optional mode, gain, sample_rate, squelch and options. A preset with the same name as a built-in one replaces it."
   ssl:
     name: Use HTTPS
     description: Serve over HTTPS. Uses the certificate in /ssl, or a self-signed one if none is found.

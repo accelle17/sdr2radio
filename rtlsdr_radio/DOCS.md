@@ -13,9 +13,11 @@ speaker, an Amazon Echo or Music Assistant.
 | `https://homeassistant.local:8443/fm/162.55.mp3` | NOAA weather radio (narrow FM) |
 | `https://homeassistant.local:8443/am/118.3.mp3` | Airband (AM) |
 | `https://homeassistant.local:8443/162.55.mp3?mode=fm` | The same as `/fm/162.55.mp3`, as a query string |
-| `https://homeassistant.local:8443/100.1.m3u` | An M3U playlist pointing to the stream |
-| `https://homeassistant.local:8443/station/<name>` | A preset from the **stations** option |
-| `https://homeassistant.local:8443/playlist.m3u` | An M3U playlist of all presets |
+| `https://homeassistant.local:8443/100.1.m3u`, `/100.1.pls` | An M3U or PLS playlist pointing to the stream |
+| `https://homeassistant.local:8443/station/jam-88-3` | A preset (see [Station presets](#station-presets)); add `.m3u` or `.pls` for a playlist |
+| `https://homeassistant.local:8443/playlist.m3u`, `/playlist.pls` | A playlist of all presets |
+| `/api/stations.json` | All presets in Radio Browser's station format |
+| `/api/homeassistant/script.yaml` | A ready-made Home Assistant script to play presets through Music Assistant |
 | `http://homeassistant.local:8180/...` | The same streams over plain HTTP, for speakers that reject the certificate |
 | `/api/status` | What each dongle is tuned to and how many listeners it has |
 
@@ -58,9 +60,17 @@ Each dongle plays one frequency at a time.
   playing get its current settings (gain, bandwidth, …): a different `?gain=` on the URL never
   takes a second dongle.
 - A new frequency goes to a **free** dongle, so with two dongles two frequencies can play at once.
-- When every dongle is busy, the dongle with the fewest listeners is retuned to the new
-  frequency, and the streams of its old listeners stop.
-- A dongle stops 2 seconds after its last listener leaves.
+- When every dongle is busy playing other frequencies to someone, the **When all dongles are
+  busy** option (`when_busy`) decides what a new listener gets:
+  - `tone` (default): a 3-second busy signal, then the stream ends. Speakers handle this
+    better than an error, and nobody already listening is cut off.
+  - `error`: HTTP 503 with `Retry-After: 15` and a message saying what each dongle is playing.
+  - `take_over`: the dongle with the fewest listeners is retuned, and its listeners' streams stop.
+- A dongle that nobody is listening to is free, even while it lingers.
+- **Linger:** a dongle stays on its frequency for `linger_seconds` (default 15) after the last
+  listener leaves, then stops. Speakers that reconnect, which Cast does when it starts a
+  stream, get the same dongle back straight away. During the linger, any other frequency
+  can still take the dongle.
 
 ## Playing on speakers
 
@@ -84,11 +94,46 @@ so set up a certificate (for example with the Let's Encrypt or DuckDNS app) and 
 stream URL to Echo, such as Music Assistant.
 
 **Music Assistant.** Open **Radio**, click the add icon in the top right corner and paste
-a stream URL, for example `http://192.168.1.10:8180/fm/162.55.mp3` or
-`http://192.168.1.10:8180/station/noaa-weather`. Use the plain HTTP port unless you have a
+a stream URL, for example `http://192.168.1.10:8180/station/jam-88-3` or
+`http://192.168.1.10:8180/fm/162.55.mp3`. Use the plain HTTP port unless you have a
 trusted certificate. The stream sends ICY metadata, so Music Assistant shows the station
 name and frequency as the title. Music Assistant can then play it on any of its players,
 including Cast and Echo.
+
+To pick a preset and a speaker from Home Assistant, open
+`http://192.168.1.10:8180/api/homeassistant/script.yaml` and paste it into `scripts.yaml`, or into
+a new script in YAML mode. It creates **Play SDR radio station**, with a speaker picker and a
+list of every preset, and it plays the preset with `music_assistant.play_media`
+(`media_type: radio`). Open the URL on the plain HTTP port so the station URLs in the script
+are HTTP. Download it again after you change the presets.
+
+**Radio Browser.** Home Assistant's Radio Browser integration and Music Assistant's Radio
+Browser provider both read the public directory at radio-browser.info. A stream on your home
+network can't be listed there, so use the presets, playlists or the script above instead.
+`/api/stations.json` serves the presets in Radio Browser's station format, for tools that can
+import it.
+
+## Station presets
+
+Presets give a station a short, fixed URL (`/station/<name>`), appear as buttons in the web
+player and fill the playlists and the Home Assistant script.
+
+- **Built-in:** `builtin_stations: ph_metro_manila` (the default) loads the 26 FM stations
+  in Metro Manila, from Republika ni Juan 87.5 to Wish 107.5. The list follows
+  [Wikipedia's list of radio stations in Metro Manila](https://en.wikipedia.org/wiki/List_of_radio_stations_in_Metro_Manila)
+  as of June 2025. Set `builtin_stations: none` to turn it off.
+- **Your own:** add them under `stations`. A preset with the same name as a built-in one
+  replaces it, for example to give it a different gain.
+
+A preset's URL is its name in lower case with dashes: `Jam 88.3` becomes `/station/jam-88-3`,
+and `90.7 Love Radio` becomes `/station/90-7-love-radio`. `/api/status` lists every preset's URL name.
+
+## Playlists
+
+Every frequency, every preset and the full preset list have an M3U (`.m3u`) and a PLS (`.pls`)
+playlist. They point at the same host and port you fetched them from, so fetch them from port
+8180 for HTTP stream URLs. Open them in VLC, foobar2000, Kodi, or a speaker or app that
+imports playlists.
 
 ## Options
 
@@ -105,7 +150,10 @@ including Cast and Echo.
 | `wfm_options`, `fm_options`, `am_options`, `ssb_options` | rtl_fm `-E` flags per mode, comma-separated (`deemp`, `dc`, `edge`, `direct`, `offset`). |
 | `extra_args` | Extra rtl_fm arguments for every command, e.g. `-A fast`. Don't add `-d`, `-f` or an output. |
 | `bitrate` | MP3 bitrate in kbps. |
-| `stations` | Presets, each with `name`, `frequency` (MHz) and optional `mode`, `gain`, `sample_rate`, `squelch` and `options`. |
+| `linger_seconds` | How long a dongle stays on its frequency after the last listener leaves (0–600, default 15). |
+| `when_busy` | What a new listener gets when every dongle is busy: `tone`, `error` or `take_over`. |
+| `builtin_stations` | `ph_metro_manila` (Metro Manila FM presets) or `none`. |
+| `stations` | Your presets, each with `name`, `frequency` (MHz) and optional `mode`, `gain`, `sample_rate`, `squelch` and `options`. |
 | `ssl` | Serve port 8443 over HTTPS. Uses `certfile`/`keyfile` from `/ssl`; if they are missing, a self-signed certificate is created and your browser shows a warning the first time. Port 8180 is always plain HTTP. |
 | `certfile`, `keyfile` | Certificate and key file names in `/ssl`. |
 | `log_level` | `debug` logs the exact `rtl_fm` command and its output. |
