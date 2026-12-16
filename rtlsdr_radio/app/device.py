@@ -1,10 +1,11 @@
-"""Resolve the configured RTL-SDR /dev path to the index librtlsdr expects.
+"""Find RTL-SDR dongles, filter them, and map them to librtlsdr indexes.
 
 librtlsdr (and rtl_fm's ``-d`` flag) selects a dongle by its position in the
 list of supported devices that libusb enumerates, or by serial number. Home
 Assistant gives us a device node such as ``/dev/bus/usb/001/004``, so we walk
 the libusb device list the same way librtlsdr does and find the position of
-the dongle on that bus/address.
+the dongle on that bus/address. Ports and serial numbers come from sysfs, so
+the whitelist and blacklist can name a dongle by any of them.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import ctypes.util
 import logging
 import os
 import re
+from dataclasses import dataclass
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -31,9 +33,6 @@ KNOWN_DEVICES = {
     (0x1D19, 0x1104), (0x1F4D, 0xA803), (0x1F4D, 0xB803), (0x1F4D, 0xC803),
     (0x1F4D, 0xD286), (0x1F4D, 0xD803),
 }
-
-_USB_PATH = re.compile(r"^/dev/bus/usb/(\d{3})/(\d{3})$")
-
 
 class _DeviceDescriptor(ctypes.Structure):
     _fields_ = [
@@ -93,60 +92,128 @@ def list_rtlsdr_devices() -> list[tuple[int, int, int, int]]:
     return found
 
 
-def resolve_device(setting: str) -> str:
-    """Turn the add-on's ``device`` option into a value for ``rtl_fm -d``.
-
-    Accepts a /dev/bus/usb/BBB/DDD path (or a symlink to one), a plain index
-    such as ``0``, or an empty value meaning "the first dongle".
-    """
-    setting = (setting or "").strip()
-    if not setting:
-        return "0"
-    if setting.isdigit():
-        return setting
-
-    path = os.path.realpath(setting)
-    match = _USB_PATH.match(path)
-    if not match:
-        raise ValueError(
-            f"{setting!r} is not a USB device node. Pick the RTL-SDR from the "
-            "device list (it looks like /dev/bus/usb/001/004).")
-    if not os.path.exists(path):
-        raise FileNotFoundError(
-            f"{path} does not exist in the app. Is the dongle plugged in?")
-
-    bus, addr = int(match.group(1)), int(match.group(2))
-    devices = list_rtlsdr_devices()
-    for index, (dbus, daddr, vid, pid) in enumerate(devices):
-        if (dbus, daddr) == (bus, addr):
-            _LOGGER.info("Using RTL-SDR %04x:%04x at %s (librtlsdr index %d)",
-                         vid, pid, path, index)
-            return str(index)
-    raise LookupError(
-        f"{path} is not a supported RTL-SDR dongle. Supported dongles found: "
-        + (", ".join(f"/dev/bus/usb/{b:03d}/{a:03d}" for b, a, _, _ in devices)
-           or "none"))
+SYSFS_USB = os.environ.get("SYSFS_USB", "/sys/bus/usb/devices")
 
 
-def resolve_devices(settings: list[str]) -> list[tuple[str, str]]:
+@dataclass
+class Dongle:
+    index: int  # librtlsdr device index (rtl_fm -d)
+    bus: int
+    addr: int
+    vid: int
+    pid: int
+    port: str = ""  # physical port, e.g. "1-1.2"; stays the same across replugs
+    serial: str = ""
+
+    @property
+    def path(self) -> str:
+        return f"/dev/bus/usb/{self.bus:03d}/{self.addr:03d}"
+
+    @property
+    def label(self) -> str:
+        extra = ", ".join(x for x in (f"port {self.port}" if self.port else "",
+                                       f"serial {self.serial}" if self.serial else "") if x)
+        return f"{self.path}" + (f" ({extra})" if extra else "")
+
+    def matches(self, rule: str) -> bool:
+        """Does a whitelist/blacklist entry name this dongle?
+
+        Entries can be a device path (/dev/bus/usb/001/004), a bus:address
+        (001:004 or 1:4), a physical port (port:1-1.2 or 1-1.2), or a serial
+        number (serial:00000001 or just 00000001).
+        """
+        rule = str(rule).strip()
+        kind, _, value = rule.partition(":")
+        kind = kind.lower()
+        if kind == "serial":
+            return bool(self.serial) and value == self.serial
+        if kind == "port":
+            return bool(self.port) and value == self.port
+        if rule.startswith("/dev/"):
+            return os.path.realpath(rule) == self.path
+        address = re.fullmatch(r"(\d{1,3}):(\d{1,3})", rule)
+        if address:
+            return (int(address.group(1)), int(address.group(2))) == (self.bus, self.addr)
+        if re.fullmatch(r"\d+-[\d.]+", rule) and rule == self.port:
+            return True
+        return bool(self.serial) and rule == self.serial
+
+
+def _sysfs_info(bus: int, addr: int) -> tuple[str, str]:
+    """(port, serial) of the USB device at bus/addr, read from sysfs."""
+    try:
+        entries = os.listdir(SYSFS_USB)
+    except OSError:
+        return "", ""
+    for name in entries:
+        base = os.path.join(SYSFS_USB, name)
+
+        def read(attr: str) -> str:
+            try:
+                with open(os.path.join(base, attr), encoding="utf-8", errors="replace") as f:
+                    return f.read().strip()
+            except OSError:
+                return ""
+
+        if read("busnum") == str(bus) and read("devnum") == str(addr):
+            return name, read("serial")
+    return "", ""
+
+
+def list_dongles() -> list[Dongle]:
+    dongles = []
+    for index, (bus, addr, vid, pid) in enumerate(list_rtlsdr_devices()):
+        port, serial = _sysfs_info(bus, addr)
+        dongles.append(Dongle(index, bus, addr, vid, pid, port, serial))
+    return dongles
+
+
+def select_dongles(found: list[Dongle], devices: list[str], whitelist: list[str],
+                   blacklist: list[str]) -> list[Dongle]:
+    """Apply the devices picker, then the whitelist, then the blacklist."""
+    chosen = found
+    if devices:
+        chosen = [d for d in found if any(d.matches(rule) for rule in devices)]
+        missing = [r for r in devices if not any(d.matches(r) for d in found)]
+        if missing:
+            _LOGGER.warning("Selected device(s) not found or not an RTL-SDR: %s", ", ".join(missing))
+    if whitelist:
+        chosen = [d for d in chosen if any(d.matches(rule) for rule in whitelist)]
+    if blacklist:
+        for d in chosen:
+            if any(d.matches(rule) for rule in blacklist):
+                _LOGGER.info("Ignoring blacklisted dongle %s", d.label)
+        chosen = [d for d in chosen if not any(d.matches(rule) for rule in blacklist)]
+    return chosen
+
+
+def resolve_devices(devices: list[str], whitelist: list[str] | None = None,
+                    blacklist: list[str] | None = None) -> list[tuple[str, str]]:
     """Return (rtl_fm -d value, label) for every dongle the app should use.
 
-    With no configured devices, every supported dongle found on USB is used.
+    With no configured devices, every supported dongle found on USB is used,
+    minus anything the whitelist leaves out or the blacklist names.
     """
-    settings = [s for s in (settings or []) if str(s).strip()]
-    if settings:
-        return [(resolve_device(s), s) for s in settings]
+    clean = lambda items: [str(s).strip() for s in (items or []) if str(s).strip()]  # noqa: E731
+    devices, whitelist, blacklist = clean(devices), clean(whitelist), clean(blacklist)
+    if devices and all(d.isdigit() for d in devices):
+        # Plain librtlsdr indexes ("0", "1"): pass them straight to rtl_fm.
+        return [(d, f"dongle {d}") for d in devices]
     try:
-        found = list_rtlsdr_devices()
+        found = list_dongles()
     except OSError as err:
-        _LOGGER.warning("Could not list USB devices (%s); trying dongle 0", err)
+        _LOGGER.warning("Could not list USB devices (%s)", err)
         found = []
+    for d in found:
+        _LOGGER.info("Found RTL-SDR %04x:%04x at %s (index %d)", d.vid, d.pid, d.label, d.index)
     if not found:
+        if whitelist or blacklist or devices:
+            raise LookupError("No RTL-SDR dongle found on USB. Is it plugged in?")
         _LOGGER.warning("No RTL-SDR dongle found on USB yet; trying dongle 0")
         return [("0", "dongle 0")]
-    devices = []
-    for index, (bus, addr, vid, pid) in enumerate(found):
-        label = f"/dev/bus/usb/{bus:03d}/{addr:03d}"
-        _LOGGER.info("Found RTL-SDR %04x:%04x at %s (index %d)", vid, pid, label, index)
-        devices.append((str(index), label))
-    return devices
+    chosen = select_dongles(found, devices, whitelist, blacklist)
+    if not chosen:
+        raise LookupError(
+            "Every RTL-SDR dongle was filtered out by devices/whitelist/blacklist. Found: "
+            + "; ".join(d.label for d in found))
+    return [(str(d.index), d.label) for d in chosen]

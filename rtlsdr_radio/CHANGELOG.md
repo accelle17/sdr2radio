@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- `whitelist` and `blacklist` options pick which dongles the app may use, by serial number, USB port, bus:address or device path.
+- The log lists every dongle found with its port and serial number.
+
 ## 0.4.0
 
 - rtl_fm settings as options: sample rate/bandwidth and `-E` flags (deemp, dc, edge, direct, offset) per mode, plus `extra_args`.

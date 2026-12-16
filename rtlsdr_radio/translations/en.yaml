@@ -1,7 +1,13 @@
 configuration:
   devices:
     name: RTL-SDR dongles
-    description: USB device nodes of the dongles to use, for example /dev/bus/usb/001/004. Leave empty to use every RTL-SDR dongle found.
+    description: USB device nodes of the dongles to use, for example /dev/bus/usb/001/004. Leave empty to use every RTL-SDR dongle found (minus the blacklist).
+  whitelist:
+    name: Dongle whitelist
+    description: "Only use dongles that match one of these. Each entry is a serial number (serial:00000001), a USB port (port:1-1.2), a bus:address (001:004) or a device path. Empty allows all."
+  blacklist:
+    name: Dongle blacklist
+    description: "Never use dongles that match one of these, for example one used by another app. Same formats as the whitelist."
   modulation:
     name: Default demodulation
     description: Used when the URL has no ?mode= (wfm for broadcast FM, fm for narrowband, am, usb, lsb).
