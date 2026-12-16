@@ -1,0 +1,162 @@
+{
+  "name": "Philippines: Metro Manila FM",
+  "country": "PH",
+  "source": "https://en.wikipedia.org/wiki/List_of_radio_stations_in_Metro_Manila (as of June 2025)",
+  "stations": [
+    {
+      "name": "Republika ni Juan 87.5",
+      "frequency": 87.5,
+      "mode": "wfm",
+      "call_sign": "DWFO-FM"
+    },
+    {
+      "name": "Radyo Katipunan 87.9",
+      "frequency": 87.9,
+      "mode": "wfm"
+    },
+    {
+      "name": "Jam 88.3",
+      "frequency": 88.3,
+      "mode": "wfm",
+      "call_sign": "DWJM-FM"
+    },
+    {
+      "name": "AWR 89.1",
+      "frequency": 89.1,
+      "mode": "wfm",
+      "call_sign": "DWAV-FM"
+    },
+    {
+      "name": "Magic 89.9",
+      "frequency": 89.9,
+      "mode": "wfm",
+      "call_sign": "DWTM-FM"
+    },
+    {
+      "name": "90.7 Love Radio",
+      "frequency": 90.7,
+      "mode": "wfm",
+      "call_sign": "DZMB-FM"
+    },
+    {
+      "name": "91.5 Win Radio",
+      "frequency": 91.5,
+      "mode": "wfm",
+      "call_sign": "DWKY-FM"
+    },
+    {
+      "name": "92.3 FMR",
+      "frequency": 92.3,
+      "mode": "wfm",
+      "call_sign": "DWFM-FM"
+    },
+    {
+      "name": "Monster RX 93.1",
+      "frequency": 93.1,
+      "mode": "wfm",
+      "call_sign": "DWRX-FM"
+    },
+    {
+      "name": "iFM 93.9",
+      "frequency": 93.9,
+      "mode": "wfm",
+      "call_sign": "DWKC-FM"
+    },
+    {
+      "name": "Mellow 94.7",
+      "frequency": 94.7,
+      "mode": "wfm",
+      "call_sign": "DWLL-FM"
+    },
+    {
+      "name": "Eagle FM 95.5",
+      "frequency": 95.5,
+      "mode": "wfm",
+      "call_sign": "DWDM-FM"
+    },
+    {
+      "name": "96.3 Easy Rock",
+      "frequency": 96.3,
+      "mode": "wfm",
+      "call_sign": "DWRK-FM"
+    },
+    {
+      "name": "Barangay LS 97.1",
+      "frequency": 97.1,
+      "mode": "wfm",
+      "call_sign": "DWLS-FM"
+    },
+    {
+      "name": "97.9 Home Radio",
+      "frequency": 97.9,
+      "mode": "wfm",
+      "call_sign": "DWQZ-FM"
+    },
+    {
+      "name": "98.7 DZFE",
+      "frequency": 98.7,
+      "mode": "wfm",
+      "call_sign": "DZFE-FM"
+    },
+    {
+      "name": "XFM 99.5",
+      "frequency": 99.5,
+      "mode": "wfm",
+      "call_sign": "DWRT-FM"
+    },
+    {
+      "name": "RJ 100.3",
+      "frequency": 100.3,
+      "mode": "wfm",
+      "call_sign": "DZRJ-FM"
+    },
+    {
+      "name": "101.1 Yes FM",
+      "frequency": 101.1,
+      "mode": "wfm",
+      "call_sign": "DWYS-FM"
+    },
+    {
+      "name": "102.7 Star FM",
+      "frequency": 102.7,
+      "mode": "wfm",
+      "call_sign": "DWSM-FM"
+    },
+    {
+      "name": "All Radio 103.5",
+      "frequency": 103.5,
+      "mode": "wfm",
+      "call_sign": "DWOW-FM"
+    },
+    {
+      "name": "Capital 104.3",
+      "frequency": 104.3,
+      "mode": "wfm",
+      "call_sign": "DWFT-FM"
+    },
+    {
+      "name": "105.1 Brigada News FM",
+      "frequency": 105.1,
+      "mode": "wfm",
+      "call_sign": "DWBM-FM"
+    },
+    {
+      "name": "105.9 True FM",
+      "frequency": 105.9,
+      "mode": "wfm",
+      "call_sign": "DWLA-FM"
+    },
+    {
+      "name": "106.7 Energy FM",
+      "frequency": 106.7,
+      "mode": "wfm",
+      "call_sign": "DWET-FM"
+    },
+    {
+      "name": "Wish 107.5",
+      "frequency": 107.5,
+      "mode": "wfm",
+      "call_sign": "DWNU-FM"
+    }
+  ]
+}
