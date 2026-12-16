@@ -27,13 +27,13 @@ configuration:
     description: rtl_fm -s for wide FM (broadcast radio). Default 200000.
   wfm_options:
     name: WFM rtl_fm options
-    description: "Comma-separated rtl_fm -E flags: deemp, dc, edge, direct, offset. Default deemp."
+    description: "Comma-separated rtl_fm -E flags: deemp, dc, edge, direct, offset, pad. Default deemp."
   fm_sample_rate:
     name: FM (narrow) sample rate / bandwidth (Hz)
     description: rtl_fm -s for narrowband FM. 12500 for 12.5 kHz channels, 24000 for wider ones.
   fm_options:
     name: FM (narrow) rtl_fm options
-    description: "Comma-separated rtl_fm -E flags: deemp, dc, edge, direct, offset."
+    description: "Comma-separated rtl_fm -E flags: deemp, dc, edge, direct, offset, pad."
   am_sample_rate:
     name: AM sample rate / bandwidth (Hz)
     description: rtl_fm -s for AM. Default 24000.
@@ -55,6 +55,15 @@ configuration:
   when_busy:
     name: When all dongles are busy
     description: "tone: play a short busy signal (best for speakers). error: answer HTTP 503. take_over: retune the dongle with the fewest listeners, cutting them off."
+  allow_override:
+    name: Allow busy overrides
+    description: Let the web player and the API free a busy dongle or force-play a station (?force=1, /api/dongles/<n>/release, /api/tune).
+  stall_seconds:
+    name: Restart rtl_fm after this many seconds of silence
+    description: Watchdog. If a dongle with listeners produces no audio for this long, rtl_fm is restarted (up to 3 times a minute). 0 turns it off.
+  ha_sensors:
+    name: Home Assistant sensors
+    description: Publish sensor.rtl_sdr_radio_* entities (each dongle's station and listeners, total listeners, free dongles) and binary_sensor.rtl_sdr_radio_problem.
   builtin_stations:
     name: Built-in station presets
     description: "ph_metro_manila: the Metro Manila FM stations. none: only your own stations."

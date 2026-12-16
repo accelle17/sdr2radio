@@ -198,7 +198,7 @@ def resolve_devices(devices: list[str], whitelist: list[str] | None = None,
     devices, whitelist, blacklist = clean(devices), clean(whitelist), clean(blacklist)
     if devices and all(d.isdigit() for d in devices):
         # Plain librtlsdr indexes ("0", "1"): pass them straight to rtl_fm.
-        return [(d, f"dongle {d}") for d in devices]
+        return [(d, f"librtlsdr index {d}") for d in devices]
     try:
         found = list_dongles()
     except OSError as err:

@@ -1,5 +1,5 @@
 name: RTL-SDR Radio
-version: "0.6.0"
+version: "0.7.0"
 slug: rtlsdr_radio
 description: Stream any frequency from RTL-SDR USB dongles at https://<home-assistant>:<port>/<MHz>, for browsers, Cast, Echo and Music Assistant
 url: https://github.com/accelle17/sdr2radio/tree/main/rtlsdr_radio
@@ -11,6 +11,10 @@ startup: application
 boot: auto
 # Raw USB access so librtlsdr can open the dongles; the "devices" option picks which ones.
 usb: true
+# Lets the app publish its sensors to Home Assistant through the Supervisor.
+homeassistant_api: true
+# The Supervisor restarts the app if its web server stops answering.
+watchdog: "tcp://[HOST]:[PORT:8443]"
 map:
   - type: ssl
 ports:
@@ -40,6 +44,9 @@ options:
   extra_args: ""
   linger_seconds: 15
   when_busy: tone
+  allow_override: true
+  stall_seconds: 20
+  ha_sensors: true
   builtin_stations: ph_metro_manila
   stations: []
   ssl: true
@@ -69,6 +76,9 @@ schema:
   extra_args: str?
   linger_seconds: int(0,600)
   when_busy: list(tone|error|take_over)
+  allow_override: bool
+  stall_seconds: int(0,300)
+  ha_sensors: bool
   builtin_stations: list(ph_metro_manila|none)
   stations:
     - name: str

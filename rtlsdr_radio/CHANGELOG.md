@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0
+
+- Stream metadata: presets name their frequency on any URL (`/88.3` plays as "Jam 88.3"); more ICY headers (genre, url, sample rate); a "Cast SDR radio station" script that shows the name on Cast.
+- Health: a watchdog restarts a stalled or crashed rtl_fm without dropping listeners (up to 3 times a minute); `/api/health`; Supervisor watchdog; squelch pads with silence.
+- Home Assistant sensors per dongle, total listeners, free dongles, and a problem binary sensor (`ha_sensors`).
+- Busy override: **Free** and **Play anyway** in the web player, `?force=1` on stream URLs, `POST /api/dongles/<n>/release`, `POST /api/tune` (`allow_override`).
+
 ## 0.6.0
 
 - Linger: a dongle stays tuned for `linger_seconds` (default 15) after the last listener leaves, so reconnecting speakers get it straight back.
