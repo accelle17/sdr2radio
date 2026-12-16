@@ -30,6 +30,13 @@
   #stations { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 12px; }
   #stations button { font-size: 13px; padding: 6px 10px; }
   audio { display: none; }
+  #dongles { margin-top: 16px; font-size: 13px; }
+  #dongles .d { display: flex; align-items: center; gap: 8px; padding: 6px 0;
+                border-top: 1px solid rgba(127,127,127,.2); }
+  #dongles .d span { flex: 1; }
+  #dongles .bad { color: #db4437; }
+  #dongles button, #force { font-size: 12px; padding: 4px 10px; }
+  #force { display: none; margin: 8px auto 0; }
 </style>
 </head>
 <body>
@@ -55,8 +62,10 @@
     <button type="submit">Tune</button>
   </form>
   <div id="status"></div>
+  <button id="force" title="Take the dongle with the fewest listeners">Play anyway</button>
   <div id="stations"></div>
   <div class="links" id="links"></div>
+  <div id="dongles"></div>
   <audio id="audio" preload="none"></audio>
 </main>
 <script>
@@ -95,11 +104,54 @@
     document.title = freq === null ? "RTL-SDR Radio" : `${fmt(freq)} MHz · RTL-SDR Radio`;
   }
 
-  function streamUrl() { return `/${fmt(freq)}/stream.mp3?mode=${mode}&t=${Date.now()}`; }
+  let force = false;
+  let allowOverride = true;
+  function streamUrl() {
+    return `/${fmt(freq)}/stream.mp3?mode=${mode}${force ? "&force=1" : ""}&t=${Date.now()}`;
+  }
+
+  function renderDongles(s) {
+    allowOverride = s.allow_override;
+    const box = $("dongles"); box.innerHTML = "";
+    s.tuners.forEach((t) => {
+      const row = document.createElement("div"); row.className = "d";
+      const text = document.createElement("span");
+      text.textContent = `Dongle ${t.number}: ` + (t.error ? t.error : t.tuned
+        ? `${t.title} · ${t.listeners} listener${t.listeners === 1 ? "" : "s"}` : "free");
+      if (t.error) text.className = "bad";
+      row.appendChild(text);
+      if (allowOverride && (t.tuned || t.error)) {
+        const b = document.createElement("button");
+        b.textContent = "Free";
+        b.title = "Stop this dongle now; its listeners are cut off";
+        b.addEventListener("click", async () => {
+          if (t.listeners && !confirmFree(t)) return;
+          await fetch(`/api/dongles/${t.number}/release`, { method: "POST" });
+          refresh();
+        });
+        row.appendChild(b);
+      }
+      box.appendChild(row);
+    });
+  }
+  // Inline two-step confirm (no browser dialogs): first click arms, second click frees.
+  const armed = new Set();
+  function confirmFree(t) {
+    if (armed.has(t.number)) { armed.delete(t.number); return true; }
+    armed.add(t.number);
+    setStatus(`Dongle ${t.number} has ${t.listeners} listener(s). Press Free again to cut them off.`);
+    setTimeout(() => armed.delete(t.number), 5000);
+    return false;
+  }
+  async function refresh() {
+    try { renderDongles(await (await fetch("/api/status")).json()); } catch {}
+  }
+  setInterval(refresh, 5000);
 
   function play() {
     if (freq === null) return;
     playing = true; render();
+    $("force").style.display = "none";
     setStatus("Tuning…");
     audio.src = streamUrl();
     audio.play().catch((err) => { playing = false; render(); setStatus(`Press Play to start (${err.name})`); });
@@ -130,12 +182,16 @@
       const busy = s.tuners.filter((t) => t.tuned && t.listeners > 0);
       if (!mine && broken) setStatus(broken.error, true);
       else if (!mine && busy.length === s.tuners.length)
-        setStatus(`All dongles are busy (${busy.map((t) => `${fmt(t.frequency_mhz)} MHz`).join(", ")}). Try again when someone stops listening.`, true);
+      {
+        setStatus(`All dongles are busy (${busy.map((t) => t.title).join(", ")}). Try again when someone stops listening${s.allow_override ? ", or play anyway" : ""}.`, true);
+        if (s.allow_override) $("force").style.display = "block";
+      }
       else if (!mine) setStatus("Another listener took the dongle for a different frequency", true);
       else setStatus("The stream stopped. Press Play to retry.", true);
     } catch { setStatus("Lost connection to the app", true); }
   };
   audio.addEventListener("ended", ended);
+  $("force").addEventListener("click", () => { force = true; play(); force = false; });
   audio.addEventListener("error", () => { if (audio.getAttribute("src")) ended(); });
 
   playBtn.addEventListener("click", () => (playing ? stop() : play()));
@@ -151,6 +207,7 @@
   window.addEventListener("popstate", () => location.reload());
 
   fetch("/api/status").then((r) => r.json()).then((s) => {
+    renderDongles(s);
     defaultMode = s.default_mode;
     mode = mode || s.default_mode;
     const busy = s.tuners.find((t) => t.tuned);

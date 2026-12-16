@@ -17,7 +17,10 @@ speaker, an Amazon Echo or Music Assistant.
 | `https://homeassistant.local:8443/station/jam-88-3` | A preset (see [Station presets](#station-presets)); add `.m3u` or `.pls` for a playlist |
 | `https://homeassistant.local:8443/playlist.m3u`, `/playlist.pls` | A playlist of all presets |
 | `/api/stations.json` | All presets in Radio Browser's station format |
-| `/api/homeassistant/script.yaml` | A ready-made Home Assistant script to play presets through Music Assistant |
+| `/api/homeassistant/script.yaml` | Ready-made Home Assistant scripts to play presets through Music Assistant or straight on Cast |
+| `/api/health` | `200` when every dongle is healthy, `503` with the problems otherwise |
+| `POST /api/dongles/<n>/release` | Free dongle `n` now (see [Busy override](#busy-override)) |
+| `POST /api/tune?station=<name>` or `?freq=<MHz>&mode=<mode>` | Put a dongle on a station now, freeing one if they're all busy |
 | `http://homeassistant.local:8180/...` | The same streams over plain HTTP, for speakers that reject the certificate |
 | `/api/status` | What each dongle is tuned to and how many listeners it has |
 
@@ -44,7 +47,7 @@ Each setting comes from the app options and can be overridden for one URL or one
 | `gain` | `-g` | `gain` | `?gain=40.2` or `?gain=auto` |
 | `sample_rate` (or `bw`) | `-s` (the bandwidth) | `<mode>_sample_rate` | `/fm/162.55.mp3?bw=12500` |
 | `squelch` | `-l` | `squelch` (never used for `wfm`) | `/am/118.3.mp3?squelch=40` |
-| `options` | `-E` flags: `deemp`, `dc`, `edge`, `direct`, `offset` | `<mode>_options` | `/am/118.3.mp3?options=dc,offset`, or `options=none` |
+| `options` | `-E` flags: `deemp`, `dc`, `edge`, `direct`, `offset`, `pad` | `<mode>_options` | `/am/118.3.mp3?options=dc,offset`, or `options=none` |
 
 `extra_args` (options only, not URLs) adds any other rtl_fm arguments, such as `-A fast -F 9`.
 `ppm` (options only) is the dongle's frequency correction.
@@ -113,6 +116,73 @@ network can't be listed there, so use the presets, playlists or the script above
 `/api/stations.json` serves the presets in Radio Browser's station format, for tools that can
 import it.
 
+## Stream metadata
+
+Every stream says what it is playing, so speakers and apps can show a name rather than a URL:
+
+- **Station name.** A frequency that matches a preset plays under the preset's name, even
+  from a plain URL: `/88.3` shows as **Jam 88.3**. Other frequencies show as `100.1 MHz WFM`.
+- **ICY metadata** (Music Assistant, VLC, most radio apps, and Echo through Music Assistant):
+  `icy-name`, `icy-description`, `icy-genre`, `icy-url`, `icy-br`, `icy-sr`, plus an in-stream
+  `StreamTitle` such as `Jam 88.3 · 88.3 MHz WFM` when the player asks for it.
+- **Cast** ignores ICY metadata and shows the title it was given. The **Cast SDR radio
+  station** script in `/api/homeassistant/script.yaml` plays a preset with its name as the
+  title and the frequency as the subtitle.
+- `/api/status` gives each dongle's `title`, frequency, mode and listener count, for dashboards.
+
+## Health and sensors
+
+- **Watchdog.** If a dongle with listeners stops producing audio for `stall_seconds` (default
+  20), or rtl_fm crashes, the app restarts it and keeps the listeners connected. After 3
+  restarts in a minute it gives up, ends those streams and reports the error. Pressing
+  **Free** for that dongle, or a successful new broadcast on it, clears the error.
+- **Squelch** now pads with silence (`-E pad`), so a quiet channel doesn't look like a stall
+  and speakers don't drop the stream.
+- **`/api/health`** answers `200` when all dongles are healthy and `503` with the problems otherwise.
+- **The Supervisor watchdog** restarts the whole app if its web server stops answering. Turn
+  it on in the app's **Info** tab.
+- **Home Assistant sensors** (`ha_sensors: true`, the default) are updated within 5 seconds of a change:
+
+| Entity | State | Attributes |
+| --- | --- | --- |
+| `sensor.rtl_sdr_radio_dongle_<n>` | station title, `idle` or `error` | device, frequency, mode, listeners, settings, restarts, error |
+| `sensor.rtl_sdr_radio_dongle_<n>_listeners` | listeners on dongle `n` | |
+| `sensor.rtl_sdr_radio_listeners` | listeners on all dongles | |
+| `sensor.rtl_sdr_radio_free_dongles` | dongles nobody is listening to | `dongles` (total) |
+| `binary_sensor.rtl_sdr_radio_problem` | `on` when a dongle has an error | `problems` |
+
+The app creates these sensors through the Supervisor, so they have no unique ID: you can't
+rename them in the UI. After Home Assistant restarts they come back within a minute.
+
+## Busy override
+
+When every dongle is busy you can still get your station. This needs `allow_override: true`,
+the default.
+
+- **Web player:** the **Dongles** list shows what each dongle is playing, with a **Free**
+  button. If the dongle has listeners, press **Free** twice to confirm. When a station gets the
+  busy tone, the player offers **Play anyway**.
+- **Stream URL:** add `force=1`, for example `/wfm/100.1.mp3?force=1`. If no dongle is free,
+  the dongle with the fewest listeners is retuned.
+- **API**, for example from a Home Assistant `rest_command`:
+  - `POST /api/dongles/2/release` frees dongle 2. Its listeners are cut off.
+  - `POST /api/tune?station=jam-88-3` puts a dongle on Jam 88.3 now: the dongle already
+    playing it, else a free one, else the least-used one. It then lingers like any other
+    broadcast, so a speaker you start next shares it. `POST /api/dongles/1/tune?freq=118.3&mode=am`
+    picks the dongle.
+
+```yaml
+rest_command:
+  sdr_free_dongle_1:
+    url: http://192.168.1.10:8180/api/dongles/1/release
+    method: post
+  sdr_tune_jam:
+    url: http://192.168.1.10:8180/api/tune?station=jam-88-3
+    method: post
+```
+
+Dongles are numbered from 1, in the order `/api/status` and the web player list them.
+
 ## Station presets
 
 Presets give a station a short, fixed URL (`/station/<name>`), appear as buttons in the web
@@ -152,6 +222,9 @@ imports playlists.
 | `bitrate` | MP3 bitrate in kbps. |
 | `linger_seconds` | How long a dongle stays on its frequency after the last listener leaves (0–600, default 15). |
 | `when_busy` | What a new listener gets when every dongle is busy: `tone`, `error` or `take_over`. |
+| `allow_override` | Allow **Free**, **Play anyway**, `?force=1` and the release/tune API (default `true`). |
+| `stall_seconds` | Restart rtl_fm after this many seconds without audio while someone listens (default 20, 0 = off). |
+| `ha_sensors` | Publish the Home Assistant sensors (default `true`). |
 | `builtin_stations` | `ph_metro_manila` (Metro Manila FM presets) or `none`. |
 | `stations` | Your presets, each with `name`, `frequency` (MHz) and optional `mode`, `gain`, `sample_rate`, `squelch` and `options`. |
 | `ssl` | Serve port 8443 over HTTPS. Uses `certfile`/`keyfile` from `/ssl`; if they are missing, a self-signed certificate is created and your browser shows a warning the first time. Port 8180 is always plain HTTP. |

@@ -14,7 +14,14 @@
                            playlists of all presets
     /api/stations.json     presets in Radio Browser's station format
     /api/homeassistant/script.yaml
-                           a Home Assistant script to play presets via Music Assistant
+                           Home Assistant scripts to play presets via Music Assistant or Cast
+    /api/health            200 when every dongle is healthy, else 503
+    POST /api/dongles/<n>/release
+                           force-free dongle n (cuts off its listeners)
+    POST /api/tune?station=<name> | ?freq=<MHz>[&mode=..]
+    POST /api/dongles/<n>/tune?...
+                           force a dongle onto a station now, freeing it if busy
+    ?force=1 on a stream URL takes a busy dongle instead of the busy tone
     /api/status            JSON status
 
 Each dongle plays one frequency at a time. Listeners on the same frequency
@@ -45,6 +52,7 @@ from urllib.parse import urlencode
 from aiohttp import web
 
 from device import resolve_devices
+from ha_sensors import publish_forever
 
 OPTIONS_FILE = Path(os.environ.get("OPTIONS_FILE", "/data/options.json"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
@@ -59,6 +67,9 @@ MIN_MHZ, MAX_MHZ = 24.0, 1766.0
 CHUNK = 4096
 STATIONS_DIR = Path(__file__).with_name("stations")
 BUSY_POLICIES = ("tone", "error", "take_over")
+WATCHDOG_INTERVAL = 5
+MAX_RESTARTS = 3  # per RESTART_WINDOW seconds, before giving up on a broadcast
+RESTART_WINDOW = 60
 FREQ = r"[0-9]+(?:\.[0-9]+)?"
 ICY_METAINT = 16000
 
@@ -74,7 +85,7 @@ MODE_DEFAULTS = {
     "ssb_sample_rate": 12_000, "ssb_options": "",
 }
 # rtl_fm -E flags.
-ENABLE_OPTIONS = ("edge", "dc", "deemp", "direct", "offset")
+ENABLE_OPTIONS = ("edge", "dc", "deemp", "direct", "offset", "pad")
 MIN_SAMPLE_RATE, MAX_SAMPLE_RATE = 1_000, 3_200_000
 MAX_AUDIO_RATE = 48_000
 
@@ -95,6 +106,9 @@ def load_options() -> dict:
         **MODE_DEFAULTS,
         "linger_seconds": 15,
         "when_busy": "tone",
+        "allow_override": True,
+        "stall_seconds": 20,
+        "ha_sensors": True,
         "builtin_stations": "ph_metro_manila",
         "stations": [],
         "ssl": True,
@@ -157,9 +171,14 @@ class Tuner:
         self.started_at = 0.0
         self.listeners: set[asyncio.Queue] = set()
         self.error: str | None = None
+        self.title: str | None = None  # station name shown as stream metadata
+        self.last_audio = 0.0
+        self.restarts: list[float] = []  # times of automatic restarts
+        self.total_restarts = 0
         self._procs: list[asyncio.subprocess.Process] = []
         self._pump: asyncio.Task | None = None
         self._idle: asyncio.Task | None = None
+        self._stopping = False
         self._lock = asyncio.Lock()
 
     def _commands(self, tuning: Tuning) -> tuple[list[str], list[str]]:
@@ -170,9 +189,14 @@ class Tuner:
             rtl += ["-g", tuning.gain]
         if int(self.options.get("ppm", 0)):
             rtl += ["-p", str(int(self.options["ppm"]))]
+        flags = list(tuning.enable)
         if tuning.squelch:
             rtl += ["-l", str(tuning.squelch)]
-        for flag in tuning.enable:
+            # Without padding rtl_fm sends nothing while squelched, which
+            # stalls speakers and would trip the watchdog.
+            if "pad" not in flags:
+                flags.append("pad")
+        for flag in flags:
             rtl += ["-E", flag]
         rtl += shlex.split(str(self.options.get("extra_args") or ""))
         rtl.append("-")
@@ -192,7 +216,7 @@ class Tuner:
     def free(self) -> bool:
         return not self.listeners
 
-    async def subscribe(self, tuning: Tuning) -> asyncio.Queue:
+    async def subscribe(self, tuning: Tuning, title: str | None = None) -> asyncio.Queue:
         async with self._lock:
             if self._idle:
                 self._idle.cancel()
@@ -200,6 +224,7 @@ class Tuner:
             if not self.running or self.tuning is None or tuning.key != self.tuning.key:
                 await self._stop()
                 await self._start(tuning)
+                self.title = title
             elif tuning != self.tuning:
                 _LOGGER.info("%s: joining %s with its current settings (%s), not %s",
                              self.label, self.tuning.label(), self.tuning.settings(),
@@ -229,7 +254,7 @@ class Tuner:
             os.close(write_fd)
         self._procs = [rtl, ffmpeg]
         self.tuning = tuning
-        self.started_at = time.monotonic()
+        self.started_at = self.last_audio = time.monotonic()
         self.error = None
         asyncio.create_task(self._log_stderr("rtl_fm", rtl))
         asyncio.create_task(self._log_stderr("ffmpeg", ffmpeg))
@@ -256,16 +281,86 @@ class Tuner:
             chunk = await ffmpeg.stdout.read(CHUNK)
             if not chunk:
                 break
+            self.last_audio = time.monotonic()
             for queue in list(self.listeners):
                 if queue.full():  # slow client: drop its oldest audio
                     with contextlib.suppress(asyncio.QueueEmpty):
                         queue.get_nowait()
                 queue.put_nowait(chunk)
-        # Pipeline ended (retuned, stopped or crashed): end every stream on it.
+        if not self._stopping and self.listeners and self.tuning:
+            # rtl_fm or ffmpeg died (or the watchdog killed a stalled one) while
+            # people were listening: restart it and keep their streams open.
+            asyncio.create_task(self._recover(self.tuning))
+            return
+        self._end_listeners()
+
+    def _end_listeners(self) -> None:
+        """End every stream on this dongle (retuned, released, stopped or failed)."""
         for queue in list(self.listeners):
             with contextlib.suppress(asyncio.QueueFull):
                 queue.put_nowait(None)
             self.listeners.discard(queue)
+
+    async def _recover(self, tuning: Tuning) -> None:
+        async with self._lock:
+            if self._stopping or not self.listeners or self.tuning != tuning:
+                return
+            now = time.monotonic()
+            self.restarts = [t for t in self.restarts if now - t < RESTART_WINDOW]
+            title = self.title
+            if len(self.restarts) >= MAX_RESTARTS:
+                _LOGGER.error("%s: %s failed %d times in %ds, giving up", self.label,
+                              tuning.label(), len(self.restarts), RESTART_WINDOW)
+                error = self.error or "rtl_fm keeps failing"
+                await self._stop()
+                self._end_listeners()
+                self.error = error
+                return
+            self.restarts.append(now)
+            self.total_restarts += 1
+            _LOGGER.warning("%s: restarting %s (%s)", self.label, tuning.label(),
+                            self.error or "pipeline stopped")
+            await self._stop()
+            await asyncio.sleep(1)
+            await self._start(tuning)
+            self.title = title
+
+    def check_stalled(self, stall_seconds: float) -> bool:
+        """Watchdog: kill a pipeline that has stopped producing audio for its listeners."""
+        if not (self.listeners and self.running and stall_seconds > 0):
+            return False
+        silent = time.monotonic() - self.last_audio
+        if silent < stall_seconds:
+            return False
+        _LOGGER.warning("%s: no audio for %.0fs on %s, killing rtl_fm", self.label, silent,
+                        self.tuning.label() if self.tuning else "?")
+        self.error = f"Stalled: no audio for {silent:.0f}s"
+        for proc in self._procs:  # the pump sees EOF and _recover restarts it
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+        return True
+
+    async def release(self) -> None:
+        """Force-free the dongle: stop its broadcast and end every stream on it."""
+        async with self._lock:
+            if self._idle:
+                self._idle.cancel()
+                self._idle = None
+            await self._stop()
+            self._end_listeners()
+            self.error = None  # freeing a dongle also clears its last error
+
+    async def force_tune(self, tuning: Tuning, title: str | None = None) -> None:
+        """Retune now, cutting off current listeners; lingers until someone listens."""
+        async with self._lock:
+            if self._idle:
+                self._idle.cancel()
+                self._idle = None
+            await self._stop()
+            self._end_listeners()
+            await self._start(tuning)
+            self.title = title
+            self._idle = asyncio.create_task(self._stop_when_idle())
 
     async def _stop_when_idle(self) -> None:
         await asyncio.sleep(max(0, int(self.options.get("linger_seconds", 15))))
@@ -276,6 +371,15 @@ class Tuner:
             self._idle = None
 
     async def _stop(self) -> None:
+        self._stopping = True
+        try:
+            await self._stop_procs()
+        finally:
+            self._stopping = False
+        self.tuning = None
+        self.title = None
+
+    async def _stop_procs(self) -> None:
         procs, self._procs = self._procs, []
         for proc in procs:
             if proc.returncode is None:
@@ -288,25 +392,33 @@ class Tuner:
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
                 await proc.wait()
-        if self._pump:
+        if self._pump and self._pump is not asyncio.current_task():
             with contextlib.suppress(asyncio.CancelledError):
                 await self._pump
-            self._pump = None
-        self.tuning = None
+        self._pump = None
 
     async def close(self) -> None:
         async with self._lock:
             await self._stop()
 
+    @property
+    def healthy(self) -> bool:
+        return not self.error
+
     def status(self) -> dict:
+        on = bool(self.tuning and self.running)
         return {
             "device": self.label,
             "device_index": self.device_index,
             "tuned": self.running,
-            "frequency_mhz": self.tuning.mhz if self.tuning and self.running else None,
-            "mode": self.tuning.mode if self.tuning and self.running else None,
-            "settings": self.tuning.settings() if self.tuning and self.running else None,
+            "frequency_mhz": self.tuning.mhz if on else None,
+            "mode": self.tuning.mode if on else None,
+            "title": (self.title or self.tuning.label()) if on else None,
+            "settings": self.tuning.settings() if on else None,
             "listeners": len(self.listeners),
+            "seconds_since_audio": round(time.monotonic() - self.last_audio, 1) if on else None,
+            "restarts": self.total_restarts,
+            "healthy": self.healthy,
             "error": self.error,
         }
 
@@ -323,12 +435,28 @@ class AllBusy(Exception):
 class TunerPool:
     """Picks which dongle serves a frequency."""
 
-    def __init__(self, tuners: list[Tuner], when_busy: str = "tone") -> None:
+    def __init__(self, tuners: list[Tuner], when_busy: str = "tone",
+                 stall_seconds: float = 20) -> None:
         self.tuners = tuners
         self.when_busy = when_busy if when_busy in BUSY_POLICIES else "tone"
+        self.stall_seconds = stall_seconds
         self._lock = asyncio.Lock()
+        self._watchdog: asyncio.Task | None = None
 
-    def _pick(self, tuning: Tuning) -> Tuner:
+    def start_watchdog(self) -> None:
+        self._watchdog = asyncio.create_task(self._watch())
+
+    async def _watch(self) -> None:
+        while True:
+            await asyncio.sleep(WATCHDOG_INTERVAL)
+            for tuner in self.tuners:
+                tuner.check_stalled(self.stall_seconds)
+
+    @property
+    def healthy(self) -> bool:
+        return all(t.healthy for t in self.tuners)
+
+    def _pick(self, tuning: Tuning, force: bool = False) -> Tuner:
         # 1. A dongle already playing this frequency: share it.
         for tuner in self.tuners:
             if tuner.running and tuner.tuning and tuner.tuning.key == tuning.key:
@@ -340,24 +468,54 @@ class TunerPool:
         # 3. Every dongle is busy. Only with when_busy=take_over do we retune
         #    the one with the fewest listeners (oldest broadcast on a tie),
         #    which ends its listeners' streams.
-        if self.when_busy != "take_over":
+        if self.when_busy != "take_over" and not force:
             raise AllBusy(self.tuners)
         victim = min(self.tuners, key=lambda t: (len(t.listeners), t.started_at))
         _LOGGER.info("All dongles busy: %s stops %s for %s", victim.label,
                      victim.tuning.label() if victim.tuning else "?", tuning.label())
         return victim
 
-    async def subscribe(self, tuning: Tuning) -> tuple[Tuner, asyncio.Queue]:
+    async def subscribe(self, tuning: Tuning, title: str | None = None,
+                        force: bool = False) -> tuple[Tuner, asyncio.Queue]:
+        """force=True takes a busy dongle (the one with fewest listeners) if needed."""
         async with self._lock:
-            tuner = self._pick(tuning)
-            return tuner, await tuner.subscribe(tuning)
+            tuner = self._pick(tuning, force)
+            return tuner, await tuner.subscribe(tuning, title)
+
+    def get(self, number: int) -> Tuner:
+        """Dongles are numbered from 1, in the order /api/status lists them."""
+        if not 1 <= number <= len(self.tuners):
+            raise web.HTTPNotFound(text=f"No dongle {number}; there are {len(self.tuners)}")
+        return self.tuners[number - 1]
+
+    async def release(self, number: int) -> Tuner:
+        async with self._lock:
+            tuner = self.get(number)
+            _LOGGER.info("%s: released on request (%d listener(s) cut off)",
+                         tuner.label, len(tuner.listeners))
+            await tuner.release()
+            return tuner
+
+    async def force_tune(self, tuning: Tuning, title: str | None, number: int | None) -> Tuner:
+        async with self._lock:
+            if number is None:  # same frequency already playing, else a free or the least-used dongle
+                tuner = self._pick(tuning, force=True)
+            else:
+                tuner = self.get(number)
+            if tuner.running and tuner.tuning and tuner.tuning.key == tuning.key:
+                return tuner
+            _LOGGER.info("%s: force-tuned to %s on request", tuner.label, tuning.label())
+            await tuner.force_tune(tuning, title)
+            return tuner
 
     async def close(self) -> None:
+        if self._watchdog:
+            self._watchdog.cancel()
         for tuner in self.tuners:
             await tuner.close()
 
     def status(self) -> list[dict]:
-        return [t.status() for t in self.tuners]
+        return [{"number": n, **t.status()} for n, t in enumerate(self.tuners, 1)]
 
 
 def _bad(text: str) -> web.HTTPBadRequest:
@@ -473,6 +631,18 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
         except (KeyError, ValueError, web.HTTPException) as err:
             _LOGGER.warning("Skipping station %r: %s", station, getattr(err, "text", err))
     _LOGGER.info("%d station preset(s) loaded", len(stations))
+    names_by_key = {}
+    for name, tuning in stations.values():
+        names_by_key.setdefault(tuning.key, name)
+    allow_override = bool(options.get("allow_override", True))
+
+    def title_for(tuning: Tuning, name: str | None = None) -> str:
+        """Station name for a frequency, e.g. /88.3 plays as "Jam 88.3"."""
+        return name or names_by_key.get(tuning.key) or tuning.label()
+
+    def check_override() -> None:
+        if not allow_override:
+            raise web.HTTPForbidden(text="Busy overrides are turned off (allow_override: false)")
     player_html = (WEB_DIR / "player.html").read_text()
     busy_tone = make_busy_tone() if pool.when_busy == "tone" else None
 
@@ -488,15 +658,26 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
         query = urlencode({k: request.query[k] for k in OVERRIDE_KEYS if request.query.get(k)})
         return f"{base_url(request)}/{tuning.mode}/{tuning.mhz:g}.mp3" + (f"?{query}" if query else "")
 
-    async def stream_audio(request: web.Request, tuning: Tuning, title: str) -> web.StreamResponse:
+    async def stream_audio(request: web.Request, tuning: Tuning,
+                           name: str | None = None) -> web.StreamResponse:
+        title = title_for(tuning, name)
+        force = request.query.get("force", "").lower() in ("1", "true", "yes")
+        if force:
+            check_override()
         headers = {
             "Content-Type": "audio/mpeg",
             "Cache-Control": "no-cache, no-store",
             "Access-Control-Allow-Origin": "*",
             "icy-name": title,
-            "icy-description": f"RTL-SDR {tuning.label()}",
+            "icy-description": f"{tuning.label()} via RTL-SDR",
+            "icy-genre": {"wfm": "FM radio", "fm": "Narrowband FM", "am": "AM"}.get(
+                tuning.mode, "Sideband"),
+            "icy-url": base_url(request),
             "icy-br": str(int(options.get("bitrate", 128))),
+            "icy-sr": "44100",
+            "icy-pub": "0",
             "X-Tuned-Frequency": f"{tuning.mhz:g}",
+            "X-Station-Name": title.encode("ascii", "replace").decode(),
         }
         # Music Assistant and most radio players ask for ICY metadata, which
         # lets them show the station name as the "now playing" title.
@@ -506,7 +687,7 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
         if request.method == "HEAD":  # players probing the content type
             return web.Response(headers=headers)
         try:
-            tuner, queue = await pool.subscribe(tuning)
+            tuner, queue = await pool.subscribe(tuning, title, force)
         except AllBusy as busy:
             _LOGGER.info("Busy: %s requested %s", busy, tuning.label())
             if busy_tone:
@@ -519,7 +700,7 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
                 text=f"{busy}. Try again when a listener stops.",
                 headers={"Retry-After": "15", "X-SDR-Busy": "1"}) from None
         response = web.StreamResponse(headers=headers)
-        meta = icy_block(f"{title} ({tuning.label()})" if title != tuning.label() else title)
+        meta = icy_block(f"{title} · {tuning.label()}" if title != tuning.label() else title)
         until_meta = metaint
         try:
             await response.prepare(request)
@@ -565,11 +746,11 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
         tuning = tuning_from(request)
         if wants_html(request):
             return web.Response(text=player_html, content_type="text/html")
-        return await stream_audio(request, tuning, tuning.label())
+        return await stream_audio(request, tuning)
 
     async def frequency_stream(request: web.Request) -> web.StreamResponse:
         tuning = tuning_from(request)
-        return await stream_audio(request, tuning, tuning.label())
+        return await stream_audio(request, tuning)
 
     async def frequency_playlist(request: web.Request) -> web.Response:
         tuning = tuning_from(request)
@@ -604,42 +785,90 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
         } for slug, (name, tuning) in stations.items()])
 
     async def ha_script(request: web.Request) -> web.Response:
-        """A ready-to-paste Home Assistant script: pick a player and a preset."""
+        """Ready-to-paste Home Assistant scripts: pick a speaker and a preset."""
         q = json.dumps
-        lines = [
-            "# Paste into scripts.yaml (or a new script in YAML mode).",
-            "# Plays an RTL-SDR preset through Music Assistant on any of its players.",
-            "sdr_radio_play:",
-            "  alias: Play SDR radio station",
-            "  icon: mdi:radio-tower",
-            "  mode: restart",
-            "  fields:",
-            "    player:",
-            "      name: Player",
-            "      required: true",
-            "      selector:",
-            "        entity:",
-            "          domain: media_player",
-            "          integration: music_assistant",
-            "    station:",
-            "      name: Station",
-            "      required: true",
-            "      selector:",
-            "        select:",
-            "          options:",
-        ]
-        for slug, (name, _) in stations.items():
-            lines += [f"            - label: {q(name)}", f"              value: {q(station_url(request, slug))}"]
-        lines += [
-            "  sequence:",
-            "    - action: music_assistant.play_media",
-            "      target:",
-            "        entity_id: \"{{ player }}\"",
-            "      data:",
-            "        media_id: \"{{ station }}\"",
-            "        media_type: radio",
-        ]
+        station_map = ["        stations:"]
+        options_list = []
+        for slug, (name, tuning) in stations.items():
+            station_map += [f"          {q(slug)}:", f"            name: {q(name)}",
+                            f"            url: {q(station_url(request, slug))}",
+                            f"            subtitle: {q(tuning.label())}"]
+            options_list += [f"            - label: {q(name)}", f"              value: {q(slug)}"]
+
+        def script(key: str, alias: str, comment: str, integration: str | None,
+                   step: list[str]) -> list[str]:
+            lines = [f"# {comment}", f"{key}:", f"  alias: {alias}", "  icon: mdi:radio-tower",
+                     "  mode: restart", "  fields:", "    player:", "      name: Speaker",
+                     "      required: true", "      selector:", "        entity:",
+                     "          domain: media_player"]
+            if integration:
+                lines.append(f"          integration: {integration}")
+            lines += ["    station:", "      name: Station", "      required: true",
+                      "      selector:", "        select:", "          options:", *options_list,
+                      "  sequence:", "    - variables:", *station_map,
+                      "        # (one entry per preset; download this file again after changing them)",
+                      "    - variables:", "        s: \"{{ stations[station] }}\"", *step]
+            return lines
+
+        lines = ["# Paste into scripts.yaml, or into a new script in YAML mode.", ""]
+        lines += script(
+            "sdr_radio_play", "Play SDR radio station",
+            "Plays a preset through Music Assistant (shows the name via ICY metadata).",
+            "music_assistant",
+            ["    - action: music_assistant.play_media", "      target:",
+             "        entity_id: \"{{ player }}\"", "      data:",
+             "        media_id: \"{{ s.url }}\"", "        media_type: radio"])
+        lines += [""]
+        lines += script(
+            "sdr_radio_cast", "Cast SDR radio station",
+            "Plays a preset straight on a Cast speaker or display, with its name as the title.",
+            "cast",
+            ["    - action: media_player.play_media", "      target:",
+             "        entity_id: \"{{ player }}\"", "      data:",
+             "        media_content_id: \"{{ s.url }}\"", "        media_content_type: music",
+             "        extra:", "          title: \"{{ s.name }}\"", "          metadata:",
+             "            metadataType: 0", "            title: \"{{ s.name }}\"",
+             "            subtitle: \"{{ s.subtitle }}\""])
         return web.Response(text="\n".join(lines) + "\n", content_type="text/yaml")
+
+    def tuning_and_name_from_query(request: web.Request) -> tuple[Tuning, str | None]:
+        """For the API: ?station=<slug>, or ?freq=<MHz>[&mode=..&gain=..]."""
+        if request.query.get("station"):
+            slug = slugify(request.query["station"])
+            if slug not in stations:
+                raise web.HTTPNotFound(text=f"No station named {request.query['station']!r}")
+            name, tuning = stations[slug]
+            return tuning, name
+        try:
+            mhz = float(request.query["freq"])
+        except (KeyError, ValueError):
+            raise web.HTTPBadRequest(text="Give ?station=<name> or ?freq=<MHz>") from None
+        return validate(mhz, request.query.get("mode", default_mode).lower(), options,
+                        {k: request.query.get(k) for k in OVERRIDE_KEYS}), None
+
+    def dongle_number(request: web.Request) -> int:
+        return int(request.match_info["number"])
+
+    async def api_release(request: web.Request) -> web.Response:
+        check_override()
+        tuner = await pool.release(dongle_number(request))
+        return web.json_response({"released": dongle_number(request), "device": tuner.label,
+                                  "tuners": pool.status()})
+
+    async def api_tune(request: web.Request) -> web.Response:
+        """Force a dongle onto a frequency now, freeing it if busy. Listeners then share it."""
+        check_override()
+        tuning, name = tuning_and_name_from_query(request)
+        number = dongle_number(request) if "number" in request.match_info else None
+        tuner = await pool.force_tune(tuning, title_for(tuning, name), number)
+        return web.json_response({
+            "dongle": pool.tuners.index(tuner) + 1, "title": title_for(tuning, name),
+            "stream_url": stream_url(request, tuning), "tuners": pool.status()})
+
+    async def health(request: web.Request) -> web.Response:
+        body = {"healthy": pool.healthy, "dongles": len(pool.tuners),
+                "problems": [f"{t.label}: {t.error}" for t in pool.tuners if t.error]}
+        return web.json_response(body, status=200 if pool.healthy else 503)
 
     async def status(request: web.Request) -> web.Response:
         return web.json_response({
@@ -650,6 +879,8 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
             "stations": [{"name": name, "slug": slug, "frequency_mhz": t.mhz, "mode": t.mode}
                          for slug, (name, t) in stations.items()],
             "when_busy": pool.when_busy,
+            "allow_override": allow_override,
+            "healthy": pool.healthy,
             "linger_seconds": int(options.get("linger_seconds", 15)),
         })
 
@@ -659,6 +890,10 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
     app.router.add_get(r"/playlist.{kind:m3u|pls}", stations_playlist)
     app.router.add_get("/api/stations.json", stations_json)
     app.router.add_get("/api/homeassistant/script.yaml", ha_script)
+    app.router.add_get("/api/health", health)
+    app.router.add_post(r"/api/dongles/{number:\d+}/release", api_release)
+    app.router.add_post(r"/api/dongles/{number:\d+}/tune", api_tune)
+    app.router.add_post("/api/tune", api_tune)
     app.router.add_get("/station/{name}", station)
     app.router.add_get(rf"/{{freq:{FREQ}}}", frequency)
     app.router.add_get(rf"/{{freq:{FREQ}}}/", frequency)
@@ -710,7 +945,9 @@ async def main() -> None:
     devices = resolve_devices(options.get("devices") or [], options.get("whitelist") or [],
                               options.get("blacklist") or [])
     pool = TunerPool([Tuner(options, index, label) for index, label in devices],
-                     str(options.get("when_busy", "tone")))
+                     str(options.get("when_busy", "tone")),
+                     float(options.get("stall_seconds", 20)))
+    pool.start_watchdog()
     _LOGGER.info("Using %d dongle(s): %s", len(devices), "; ".join(l for _, l in devices))
     app = build_app(pool, options)
     context = ssl_context(options)
@@ -724,11 +961,17 @@ async def main() -> None:
         await web.TCPSite(runner, "0.0.0.0", HTTP_PORT).start()
         _LOGGER.info("Plain HTTP for speakers: http://<home-assistant>:%d/<MHz>.mp3", HTTP_PORT)
 
+    sensors = None
+    if options.get("ha_sensors", True):
+        sensors = asyncio.create_task(publish_forever(lambda: {"tuners": pool.status()}))
+
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
     await stop.wait()
+    if sensors:
+        sensors.cancel()
     await runner.cleanup()
 
 
