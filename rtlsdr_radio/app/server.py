@@ -76,6 +76,8 @@ _LOGGER = logging.getLogger("rtlsdr_radio")
 def load_options() -> dict:
     options = {
         "devices": [],
+        "whitelist": [],
+        "blacklist": [],
         "modulation": "wfm",
         "gain": "auto",
         "ppm": 0,
@@ -570,9 +572,10 @@ async def main() -> None:
     logging.basicConfig(
         level=str(options.get("log_level", "info")).upper(),
         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
-    devices = resolve_devices([str(d) for d in options.get("devices") or []])
+    devices = resolve_devices(options.get("devices") or [], options.get("whitelist") or [],
+                              options.get("blacklist") or [])
     pool = TunerPool([Tuner(options, index, label) for index, label in devices])
-    _LOGGER.info("Using %d dongle(s): %s", len(devices), ", ".join(l for _, l in devices))
+    _LOGGER.info("Using %d dongle(s): %s", len(devices), "; ".join(l for _, l in devices))
     app = build_app(pool, options)
     context = ssl_context(options)
 

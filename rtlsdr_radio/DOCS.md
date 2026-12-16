@@ -95,6 +95,8 @@ including Cast and Echo.
 | Option | Description |
 | --- | --- |
 | `devices` | USB device nodes of the dongles to use, for example `/dev/bus/usb/001/004`. Pick them from the list. Leave empty to use every RTL-SDR dongle found. |
+| `whitelist` | Only use dongles that match one of these entries. Empty allows every dongle. See [Choosing dongles](#choosing-dongles). |
+| `blacklist` | Never use dongles that match one of these entries, for example a dongle another app uses for ADS-B or 433 MHz. |
 | `modulation` | Default demodulation when the URL has no `?mode=`. |
 | `gain` | `auto` or a tuner gain in dB, such as `40.2`. |
 | `ppm` | Frequency correction for the dongles' crystals. |
@@ -127,6 +129,28 @@ stations:
 ```
 
 The ports can be changed, or port 8180 turned off, under the app's **Network** section.
+
+### Choosing dongles
+
+The app uses every RTL-SDR it finds, unless you narrow it down. It applies the
+`devices` list first, then the `whitelist`, then the `blacklist`. Entries in
+`whitelist` and `blacklist` can name a dongle by:
+
+| Entry | Example | Notes |
+| --- | --- | --- |
+| Serial number | `serial:00000001`, or just `00000001` | The most reliable. Many dongles ship with the same serial (`00000001`); give each a unique one with `rtl_eeprom -s <serial>` on any computer. |
+| USB port | `port:1-1.2`, or just `1-1.2` | The physical socket. It stays the same when the dongle is replugged into the same socket. |
+| Bus and address | `001:004` or `1:4` | Changes every time the dongle is replugged. |
+| Device path | `/dev/bus/usb/001/004` | The same as bus and address. |
+
+The app's log lists every dongle it found with all of these, for example
+`Found RTL-SDR 0bda:2838 at /dev/bus/usb/001/007 (port 1-1.3, serial ADSB)`, so you can
+copy what you need from there. Example: keep the ADS-B dongle for another app.
+
+```yaml
+blacklist:
+  - serial:ADSB
+```
 
 ### Finding the device paths
 
