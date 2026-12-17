@@ -289,4 +289,7 @@ or leave `devices` empty to use whatever dongles are plugged in.
 - **"is not a supported RTL-SDR dongle"**: a selected device is something else on USB.
   The log lists the RTL-SDR devices it did find.
 - **A Cast speaker shows an error right away**: use the `http://…:8180/` URL, or a trusted certificate.
+- **No sound and "no audio for 20s, restarting rtl_fm" in the log**: rtl_fm started but the dongle
+  sends no samples. Unplug and replug the dongle (or reboot the host), then press **Free** and play again.
+  rtl_fm's startup lines just above show what it found (tuner type, sample rate, gain).
 - **No sound on iOS/Safari after switching apps**: press Play again; browsers stop background audio.
