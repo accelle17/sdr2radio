@@ -131,6 +131,21 @@
         });
         row.appendChild(b);
       }
+      if (allowOverride) {
+        const r = document.createElement("button");
+        r.textContent = "Reset";
+        r.title = "Reset the dongle's USB connection, like unplugging and replugging it";
+        r.addEventListener("click", async () => {
+          r.disabled = true;
+          setStatus(`Resetting dongle ${t.number}…`);
+          try {
+            const res = await (await fetch(`/api/dongles/${t.number}/reset`, { method: "POST" })).json();
+            setStatus(res.ok ? `Dongle ${t.number} reset.` : res.error, !res.ok);
+          } catch { setStatus(`Could not reset dongle ${t.number}.`, true); }
+          refresh();
+        });
+        row.appendChild(r);
+      }
       box.appendChild(row);
     });
   }
