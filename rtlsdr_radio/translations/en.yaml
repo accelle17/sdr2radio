@@ -60,7 +60,7 @@ configuration:
     description: Let the web player and the API free a busy dongle or force-play a station (?force=1, /api/dongles/<n>/release, /api/tune).
   stall_seconds:
     name: Restart rtl_fm after this many seconds of silence
-    description: Watchdog. If a dongle with listeners produces no audio for this long, rtl_fm is restarted (up to 3 times a minute). 0 turns it off.
+    description: Watchdog. If a dongle with listeners produces no audio for this long, rtl_fm is restarted; after 3 restarts in a row without audio the dongle's USB connection is reset, then the stream stops if it's still silent. 0 turns it off.
   ha_sensors:
     name: Home Assistant sensors
     description: Publish sensor.rtl_sdr_radio_* entities (each dongle's station and listeners, total listeners, free dongles) and binary_sensor.rtl_sdr_radio_problem.

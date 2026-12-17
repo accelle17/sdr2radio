@@ -18,6 +18,9 @@
     /api/health            200 when every dongle is healthy, else 503
     POST /api/dongles/<n>/release
                            force-free dongle n (cuts off its listeners)
+    POST /api/dongles/<n>/reset
+                           reset dongle n's USB connection (like replugging it);
+                           its listeners stay on and the station restarts
     POST /api/tune?station=<name> | ?freq=<MHz>[&mode=..]
     POST /api/dongles/<n>/tune?...
                            force a dongle onto a station now, freeing it if busy
@@ -51,7 +54,7 @@ from urllib.parse import urlencode
 
 from aiohttp import web
 
-from device import resolve_devices
+from device import reset_usb, resolve_devices
 from ha_sensors import publish_forever
 
 OPTIONS_FILE = Path(os.environ.get("OPTIONS_FILE", "/data/options.json"))
@@ -177,6 +180,7 @@ class Tuner:
         self.last_audio = 0.0
         self.failed_starts = 0  # failures in a row (no audio, or died within a minute)
         self.got_audio = False  # has the current pipeline produced any audio?
+        self.usb_reset_done = False  # already reset the USB in this run of failures?
         self.total_restarts = 0
         self._procs: list[asyncio.subprocess.Process] = []
         self._pump: asyncio.Task | None = None
@@ -227,6 +231,7 @@ class Tuner:
             if not self.running or self.tuning is None or tuning.key != self.tuning.key:
                 await self._stop()
                 self.failed_starts = 0  # a new broadcast gets a fresh restart budget
+                self.usb_reset_done = False
                 await self._start(tuning)
                 self.title = title
             elif tuning != self.tuning:
@@ -333,15 +338,37 @@ class Tuner:
             # counting afresh. One that never played, or died quickly, counts.
             if self.got_audio and time.monotonic() - self.started_at >= HEALTHY_RUN_SECONDS:
                 self.failed_starts = 0
+                self.usb_reset_done = False
             self.failed_starts += 1
+            reset_error = None
+            if self.failed_starts > MAX_RESTARTS and not self.usb_reset_done:
+                # Restarting rtl_fm didn't help: reset the dongle's USB connection
+                # (the software version of replugging it) and try once more.
+                self.usb_reset_done = True
+                _LOGGER.warning("%s: %s still has no audio after %d restarts, resetting the "
+                                "dongle's USB connection", self.label, tuning.label(), MAX_RESTARTS)
+                last_error = self.error
+                await self._stop()
+                reset_error = await self._reset_usb()
+                if reset_error is None:
+                    self.total_restarts += 1
+                    await self._start(tuning)
+                    self.title = title
+                    return
+                self.error = last_error
             if self.failed_starts > MAX_RESTARTS:
                 _LOGGER.error(
-                    "%s: %s failed again after %d restarts, giving up. If rtl_fm's startup "
-                    "lines above look normal but there's no audio, unplug and replug the dongle.",
+                    "%s: %s failed again after %d restarts and a USB reset, giving up and "
+                    "stopping the stream. If rtl_fm's startup lines above look normal but "
+                    "there's no audio, unplug and replug the dongle.",
                     self.label, tuning.label(), MAX_RESTARTS)
-                error = (self.error if self.error and not self.error.startswith("Stalled")
-                         else f"No audio from rtl_fm after {MAX_RESTARTS} restarts; "
-                              "unplug and replug the dongle")
+                if reset_error:
+                    error = f"No audio after {MAX_RESTARTS} restarts; {reset_error}"
+                elif self.error and not self.error.startswith("Stalled"):
+                    error = self.error
+                else:
+                    error = (f"No audio from rtl_fm after {MAX_RESTARTS} restarts and a USB "
+                             "reset; unplug and replug the dongle")
                 await self._stop()
                 self._end_listeners()
                 self.error = error
@@ -382,6 +409,45 @@ class Tuner:
             self._end_listeners()
             self.error = None  # freeing a dongle also clears its last error
             self.failed_starts = 0
+            self.usb_reset_done = False
+
+    async def _reset_usb(self) -> str | None:
+        """Reset the dongle's USB connection (rtl_fm must be stopped). Returns an error or None."""
+        try:
+            path = await asyncio.get_running_loop().run_in_executor(
+                None, reset_usb, self.device_index)
+        except (OSError, LookupError) as err:
+            _LOGGER.error("%s: USB reset failed: %s", self.label, err)
+            return f"USB reset failed ({err}); unplug and replug the dongle"
+        _LOGGER.info("%s: USB connection reset (%s)", self.label, path)
+        return None
+
+    async def reset(self) -> str | None:
+        """Reset the dongle's USB connection now. Listeners stay; the station restarts.
+
+        Returns an error message, or None when the reset worked.
+        """
+        async with self._lock:
+            if self._idle:
+                self._idle.cancel()
+                self._idle = None
+            tuning, title = self.tuning, self.title
+            # Hold the listeners aside so stopping the pipeline doesn't end their streams.
+            keep, self.listeners = self.listeners, set()
+            await self._stop()
+            self.listeners = keep
+            error = await self._reset_usb()
+            self.failed_starts = 0
+            self.usb_reset_done = False
+            if error:
+                self._end_listeners()
+                self.error = error
+                return error
+            self.error = None
+            if tuning and self.listeners:
+                await self._start(tuning)
+                self.title = title
+            return None
 
     async def force_tune(self, tuning: Tuning, title: str | None = None) -> None:
         """Retune now, cutting off current listeners; lingers until someone listens."""
@@ -392,6 +458,7 @@ class Tuner:
             await self._stop()
             self._end_listeners()
             self.failed_starts = 0
+            self.usb_reset_done = False
             await self._start(tuning)
             self.title = title
             self._idle = asyncio.create_task(self._stop_when_idle())
@@ -532,6 +599,13 @@ class TunerPool:
                          tuner.label, len(tuner.listeners))
             await tuner.release()
             return tuner
+
+    async def reset(self, number: int) -> tuple[Tuner, str | None]:
+        async with self._lock:
+            tuner = self.get(number)
+            _LOGGER.info("%s: USB reset on request (%d listener(s))",
+                         tuner.label, len(tuner.listeners))
+            return tuner, await tuner.reset()
 
     async def force_tune(self, tuning: Tuning, title: str | None, number: int | None) -> Tuner:
         async with self._lock:
@@ -899,6 +973,13 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
         return web.json_response({"released": dongle_number(request), "device": tuner.label,
                                   "tuners": pool.status()})
 
+    async def api_reset(request: web.Request) -> web.Response:
+        check_override()
+        tuner, error = await pool.reset(dongle_number(request))
+        return web.json_response({"reset": dongle_number(request), "device": tuner.label,
+                                  "ok": error is None, "error": error,
+                                  "tuners": pool.status()}, status=500 if error else 200)
+
     async def api_tune(request: web.Request) -> web.Response:
         """Force a dongle onto a frequency now, freeing it if busy. Listeners then share it."""
         check_override()
@@ -936,6 +1017,7 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
     app.router.add_get("/api/homeassistant/script.yaml", ha_script)
     app.router.add_get("/api/health", health)
     app.router.add_post(r"/api/dongles/{number:\d+}/release", api_release)
+    app.router.add_post(r"/api/dongles/{number:\d+}/reset", api_reset)
     app.router.add_post(r"/api/dongles/{number:\d+}/tune", api_tune)
     app.router.add_post("/api/tune", api_tune)
     app.router.add_get("/station/{name}", station)

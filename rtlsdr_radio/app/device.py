@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import fcntl
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass
 
 _LOGGER = logging.getLogger(__name__)
@@ -137,6 +139,43 @@ class Dongle:
         if re.fullmatch(r"\d+-[\d.]+", rule) and rule == self.port:
             return True
         return bool(self.serial) and rule == self.serial
+
+
+# USBDEVFS_RESET from linux/usbdevice_fs.h: _IO('U', 20)
+USBDEVFS_RESET = 0x5514
+
+
+def reset_usb(device_index: str) -> str:
+    """Reset the dongle's USB connection, as if it were unplugged and plugged back in.
+
+    Takes the librtlsdr index rtl_fm uses (``-d``) and returns the device path
+    that was reset. Blocks for a couple of seconds; run it in an executor.
+    rtl_fm must not be running on the dongle. Raises OSError or LookupError.
+    """
+    if not str(device_index).isdigit():
+        raise LookupError(f"can only reset a dongle chosen by index, not {device_index!r}")
+    found = list_rtlsdr_devices()
+    index = int(device_index)
+    if index >= len(found):
+        raise LookupError(f"dongle {index} is not on USB any more ({len(found)} found)")
+    bus, addr, _vid, _pid = found[index]
+    path = f"/dev/bus/usb/{bus:03d}/{addr:03d}"
+    fd = os.open(path, os.O_WRONLY)
+    try:
+        fcntl.ioctl(fd, USBDEVFS_RESET, 0)
+    finally:
+        os.close(fd)
+    # Give the kernel time to re-enumerate the device before rtl_fm opens it.
+    deadline = time.monotonic() + 5
+    time.sleep(1)
+    while time.monotonic() < deadline:
+        try:
+            if len(list_rtlsdr_devices()) > index:
+                break
+        except OSError:
+            pass
+        time.sleep(0.5)
+    return path
 
 
 def _sysfs_info(bus: int, addr: int) -> tuple[str, str]:

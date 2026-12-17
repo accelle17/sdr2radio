@@ -20,6 +20,7 @@ speaker, an Amazon Echo or Music Assistant.
 | `/api/homeassistant/script.yaml` | Ready-made Home Assistant scripts to play presets through Music Assistant or straight on Cast |
 | `/api/health` | `200` when every dongle is healthy, `503` with the problems otherwise |
 | `POST /api/dongles/<n>/release` | Free dongle `n` now (see [Busy override](#busy-override)) |
+| `POST /api/dongles/<n>/reset` | Reset dongle `n`'s USB connection, like replugging it. Listeners stay on and the station restarts |
 | `POST /api/tune?station=<name>` or `?freq=<MHz>&mode=<mode>` | Put a dongle on a station now, freeing one if they're all busy |
 | `http://homeassistant.local:8180/...` | The same streams over plain HTTP, for speakers that reject the certificate |
 | `/api/status` | What each dongle is tuned to and how many listeners it has |
@@ -133,9 +134,11 @@ Every stream says what it is playing, so speakers and apps can show a name rathe
 ## Health and sensors
 
 - **Watchdog.** If a dongle with listeners stops producing audio for `stall_seconds` (default
-  20), or rtl_fm crashes, the app restarts it and keeps the listeners connected. After 3
-  restarts in a minute it gives up, ends those streams and reports the error. Pressing
-  **Free** for that dongle, or a successful new broadcast on it, clears the error.
+  20), or rtl_fm crashes, the app restarts it and keeps the listeners connected. If 3
+  restarts in a row bring no audio back, it resets the dongle's USB connection (the software
+  version of unplugging and replugging it) and tries once more. If that doesn't help either,
+  it gives up, ends those streams and reports the error. Pressing **Free** or **Reset** for
+  that dongle, or a successful new broadcast on it, clears the error.
 - **Squelch** now pads with silence (`-E pad`), so a quiet channel doesn't look like a stall
   and speakers don't drop the stream.
 - **`/api/health`** answers `200` when all dongles are healthy and `503` with the problems otherwise.
@@ -160,12 +163,15 @@ When every dongle is busy you can still get your station. This needs `allow_over
 the default.
 
 - **Web player:** the **Dongles** list shows what each dongle is playing, with a **Free**
-  button. If the dongle has listeners, press **Free** twice to confirm. When a station gets the
+  button. If the dongle has listeners, press **Free** twice to confirm. **Reset** resets the
+  dongle's USB connection, like unplugging and replugging it, and keeps its listeners. When a station gets the
   busy tone, the player offers **Play anyway**.
 - **Stream URL:** add `force=1`, for example `/wfm/100.1.mp3?force=1`. If no dongle is free,
   the dongle with the fewest listeners is retuned.
 - **API**, for example from a Home Assistant `rest_command`:
   - `POST /api/dongles/2/release` frees dongle 2. Its listeners are cut off.
+  - `POST /api/dongles/1/reset` resets dongle 1's USB connection. It answers `500` with the
+    reason if the reset failed.
   - `POST /api/tune?station=jam-88-3` puts a dongle on Jam 88.3 now: the dongle already
     playing it, else a free one, else the least-used one. It then lingers like any other
     broadcast, so a speaker you start next shares it. `POST /api/dongles/1/tune?freq=118.3&mode=am`
@@ -290,6 +296,10 @@ or leave `devices` empty to use whatever dongles are plugged in.
   The log lists the RTL-SDR devices it did find.
 - **A Cast speaker shows an error right away**: use the `http://…:8180/` URL, or a trusted certificate.
 - **No sound and "no audio for 20s, restarting rtl_fm" in the log**: rtl_fm started but the dongle
-  sends no samples. Unplug and replug the dongle (or reboot the host), then press **Free** and play again.
-  rtl_fm's startup lines just above show what it found (tuner type, sample rate, gain).
+  sends no samples. The app resets the dongle's USB connection after 3 failed restarts, and you can
+  press **Reset** in the web player at any time. If it's still silent, unplug and replug the dongle
+  (or reboot the host), then play again. rtl_fm's startup lines in the log show what it found
+  (tuner type, sample rate, gain).
+- **"USB reset failed"**: the dongle is gone from USB, or the host refused the reset. Unplug and
+  replug it.
 - **No sound on iOS/Safari after switching apps**: press Play again; browsers stop background audio.

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.2
+
+- USB reset instead of replugging: when 3 rtl_fm restarts in a row bring no audio back, the app resets the dongle's USB connection and tries once more. If it's still silent, it stops the stream and reports the error.
+- **Reset** button for each dongle in the web player, and `POST /api/dongles/<n>/reset`. Listeners stay connected and the station restarts after the reset.
+
 ## 0.7.1
 
 - Fix: a listener that disconnected while the dongle sent no audio was never noticed, so the watchdog kept restarting rtl_fm for nobody. Streams now check every 2 seconds whether the client is still there.
