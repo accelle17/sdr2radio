@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.1
+
+- Fix: a listener that disconnected while the dongle sent no audio was never noticed, so the watchdog kept restarting rtl_fm for nobody. Streams now check every 2 seconds whether the client is still there.
+- Fix: the watchdog gives up after 3 restarts in a row that bring no audio back (the old 3-per-minute limit never tripped at the 25-second stall cadence), ends the stream and reports the error in `/api/health` and the problem sensor. **Free** or a new tune starts fresh.
+- The watchdog stops a stalled rtl_fm with SIGTERM instead of SIGKILL, which could leave the dongle returning no samples until it was replugged.
+- rtl_fm's and ffmpeg's first startup lines are now in the log at INFO, plus an "audio flowing" line, so a silent dongle is easy to diagnose. The harmless "zero-copy buffer" warning is no longer treated as an error.
+
 ## 0.7.0
 
 - Stream metadata: presets name their frequency on any URL (`/88.3` plays as "Jam 88.3"); more ICY headers (genre, url, sample rate); a "Cast SDR radio station" script that shows the name on Cast.

@@ -68,8 +68,10 @@ CHUNK = 4096
 STATIONS_DIR = Path(__file__).with_name("stations")
 BUSY_POLICIES = ("tone", "error", "take_over")
 WATCHDOG_INTERVAL = 5
-MAX_RESTARTS = 3  # per RESTART_WINDOW seconds, before giving up on a broadcast
-RESTART_WINDOW = 60
+MAX_RESTARTS = 3  # restarts in a row that bring no audio back, before giving up
+HEALTHY_RUN_SECONDS = 60  # a pipeline that ran this long resets the restart count
+STARTUP_LOG_LINES = 20  # rtl_fm/ffmpeg lines logged at INFO after each start
+CLIENT_CHECK_SECONDS = 2  # how often a waiting stream checks its client is still there
 FREQ = r"[0-9]+(?:\.[0-9]+)?"
 ICY_METAINT = 16000
 
@@ -173,7 +175,8 @@ class Tuner:
         self.error: str | None = None
         self.title: str | None = None  # station name shown as stream metadata
         self.last_audio = 0.0
-        self.restarts: list[float] = []  # times of automatic restarts
+        self.failed_starts = 0  # failures in a row (no audio, or died within a minute)
+        self.got_audio = False  # has the current pipeline produced any audio?
         self.total_restarts = 0
         self._procs: list[asyncio.subprocess.Process] = []
         self._pump: asyncio.Task | None = None
@@ -223,6 +226,7 @@ class Tuner:
                 self._idle = None
             if not self.running or self.tuning is None or tuning.key != self.tuning.key:
                 await self._stop()
+                self.failed_starts = 0  # a new broadcast gets a fresh restart budget
                 await self._start(tuning)
                 self.title = title
             elif tuning != self.tuning:
@@ -255,6 +259,7 @@ class Tuner:
         self._procs = [rtl, ffmpeg]
         self.tuning = tuning
         self.started_at = self.last_audio = time.monotonic()
+        self.got_audio = False
         self.error = None
         asyncio.create_task(self._log_stderr("rtl_fm", rtl))
         asyncio.create_task(self._log_stderr("ffmpeg", ffmpeg))
@@ -262,16 +267,30 @@ class Tuner:
 
     async def _log_stderr(self, name: str, proc: asyncio.subprocess.Process) -> None:
         assert proc.stderr
-        async for raw in proc.stderr:
+        lines = 0
+        while True:
+            try:
+                raw = await proc.stderr.readline()
+            except ValueError:  # an overlong line: skip it, but keep draining stderr
+                continue
+            if not raw:
+                break
             line = raw.decode(errors="replace").rstrip()
             if not line:
                 continue
+            lines += 1
             lowered = line.lower()
             if proc not in self._procs:  # output from a pipeline being stopped
+                _LOGGER.debug("%s %s: %s", self.label, name, line)
+            elif "zero-copy" in lowered or "falling back" in lowered:
+                # librtlsdr's harmless notice inside containers, not an error
                 _LOGGER.debug("%s %s: %s", self.label, name, line)
             elif any(word in lowered for word in ("error", "failed", "no supported", "no matching")):
                 self.error = line
                 _LOGGER.error("%s %s: %s", self.label, name, line)
+            elif lines <= STARTUP_LOG_LINES:
+                # rtl_fm's startup lines (device, tuner, gain, rates) help diagnose silence
+                _LOGGER.info("%s %s: %s", self.label, name, line)
             else:
                 _LOGGER.debug("%s %s: %s", self.label, name, line)
 
@@ -282,6 +301,10 @@ class Tuner:
             if not chunk:
                 break
             self.last_audio = time.monotonic()
+            if not self.got_audio:
+                self.got_audio = True
+                _LOGGER.info("%s: audio flowing on %s", self.label,
+                             self.tuning.label() if self.tuning else "?")
             for queue in list(self.listeners):
                 if queue.full():  # slow client: drop its oldest audio
                     with contextlib.suppress(asyncio.QueueEmpty):
@@ -305,18 +328,24 @@ class Tuner:
         async with self._lock:
             if self._stopping or not self.listeners or self.tuning != tuning:
                 return
-            now = time.monotonic()
-            self.restarts = [t for t in self.restarts if now - t < RESTART_WINDOW]
             title = self.title
-            if len(self.restarts) >= MAX_RESTARTS:
-                _LOGGER.error("%s: %s failed %d times in %ds, giving up", self.label,
-                              tuning.label(), len(self.restarts), RESTART_WINDOW)
-                error = self.error or "rtl_fm keeps failing"
+            # A pipeline that played for a while before failing was fine: start
+            # counting afresh. One that never played, or died quickly, counts.
+            if self.got_audio and time.monotonic() - self.started_at >= HEALTHY_RUN_SECONDS:
+                self.failed_starts = 0
+            self.failed_starts += 1
+            if self.failed_starts > MAX_RESTARTS:
+                _LOGGER.error(
+                    "%s: %s failed again after %d restarts, giving up. If rtl_fm's startup "
+                    "lines above look normal but there's no audio, unplug and replug the dongle.",
+                    self.label, tuning.label(), MAX_RESTARTS)
+                error = (self.error if self.error and not self.error.startswith("Stalled")
+                         else f"No audio from rtl_fm after {MAX_RESTARTS} restarts; "
+                              "unplug and replug the dongle")
                 await self._stop()
                 self._end_listeners()
                 self.error = error
                 return
-            self.restarts.append(now)
             self.total_restarts += 1
             _LOGGER.warning("%s: restarting %s (%s)", self.label, tuning.label(),
                             self.error or "pipeline stopped")
@@ -335,9 +364,12 @@ class Tuner:
         _LOGGER.warning("%s: no audio for %.0fs on %s, killing rtl_fm", self.label, silent,
                         self.tuning.label() if self.tuning else "?")
         self.error = f"Stalled: no audio for {silent:.0f}s"
-        for proc in self._procs:  # the pump sees EOF and _recover restarts it
+        # SIGTERM lets rtl_fm release the dongle cleanly; a SIGKILL mid-transfer can
+        # leave it returning no samples. The pump then sees EOF and _recover restarts
+        # it (and _stop sends SIGKILL if rtl_fm ignores SIGTERM).
+        for proc in self._procs:
             with contextlib.suppress(ProcessLookupError):
-                proc.kill()
+                proc.terminate()
         return True
 
     async def release(self) -> None:
@@ -349,6 +381,7 @@ class Tuner:
             await self._stop()
             self._end_listeners()
             self.error = None  # freeing a dongle also clears its last error
+            self.failed_starts = 0
 
     async def force_tune(self, tuning: Tuning, title: str | None = None) -> None:
         """Retune now, cutting off current listeners; lingers until someone listens."""
@@ -358,6 +391,7 @@ class Tuner:
                 self._idle = None
             await self._stop()
             self._end_listeners()
+            self.failed_starts = 0
             await self._start(tuning)
             self.title = title
             self._idle = asyncio.create_task(self._stop_when_idle())
@@ -391,7 +425,10 @@ class Tuner:
             except asyncio.TimeoutError:
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
-                await proc.wait()
+                try:
+                    await asyncio.wait_for(proc.wait(), 3)
+                except asyncio.TimeoutError:
+                    _LOGGER.warning("%s: process %s did not exit", self.label, proc.pid)
         if self._pump and self._pump is not asyncio.current_task():
             with contextlib.suppress(asyncio.CancelledError):
                 await self._pump
@@ -705,7 +742,14 @@ def build_app(pool: TunerPool, options: dict) -> web.Application:
         try:
             await response.prepare(request)
             while True:
-                chunk = await queue.get()
+                try:
+                    chunk = await asyncio.wait_for(queue.get(), CLIENT_CHECK_SECONDS)
+                except asyncio.TimeoutError:
+                    # No audio yet: make sure the client is still there, so a speaker
+                    # that gave up doesn't keep the dongle busy (or the watchdog busy).
+                    if request.transport is None or request.transport.is_closing():
+                        break
+                    continue
                 if chunk is None:
                     break
                 if not metaint:
